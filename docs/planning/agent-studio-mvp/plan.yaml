@@ -1,0 +1,265 @@
+# Borrador v1; AS.02 implementará/validará el contrato.
+# bootstrap_reasoning: esfuerzo de Codex durante construcción manual.
+schema_version: '1.0'
+project:
+  name: Agent Studio
+  repository: Mario-Gijon/agent-studio
+implementation:
+  id: agent-studio-mvp
+  title: Agent Studio — MVP
+  description: Supervisión local y ejecución autónoma de planes con Codex
+git:
+  base_branch: main
+  target_branch: feat/agent-studio-mvp
+  commit_per_milestone: true
+  auto_push: true
+  auto_merge: false
+defaults:
+  model: gpt-6-luna
+  reasoning:
+    orchestrator:
+      initial: medium
+      max: high
+    implementer:
+      initial: high
+      max: high
+    validator:
+      initial: high
+      max: xhigh
+  max_correction_cycles: 2
+milestones:
+- id: AS.01
+  title: Infraestructura e integración con Codex
+  specification: milestones/AS.01.md
+  depends_on: []
+  bootstrap_reasoning: xhigh
+  reasoning:
+    orchestrator:
+      initial: high
+      max: high
+    implementer:
+      initial: xhigh
+      max: xhigh
+    validator:
+      initial: xhigh
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+- id: AS.02
+  title: Proyectos, planificación y Git
+  specification: milestones/AS.02.md
+  depends_on:
+  - AS.01
+  bootstrap_reasoning: high
+  reasoning:
+    orchestrator:
+      initial: medium
+      max: high
+    implementer:
+      initial: high
+      max: xhigh
+    validator:
+      initial: high
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+- id: AS.03
+  title: Agentes, skills y hooks
+  specification: milestones/AS.03.md
+  depends_on:
+  - AS.01
+  - AS.02
+  bootstrap_reasoning: xhigh
+  reasoning:
+    orchestrator:
+      initial: high
+      max: high
+    implementer:
+      initial: xhigh
+      max: xhigh
+    validator:
+      initial: xhigh
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+- id: AS.04
+  title: Cuotas, presupuestos e interrupciones
+  specification: milestones/AS.04.md
+  depends_on:
+  - AS.01
+  - AS.03
+  bootstrap_reasoning: xhigh
+  reasoning:
+    orchestrator:
+      initial: high
+      max: high
+    implementer:
+      initial: xhigh
+      max: xhigh
+    validator:
+      initial: xhigh
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+- id: AS.05
+  title: Motor de ejecución autónoma
+  specification: milestones/AS.05.md
+  depends_on:
+  - AS.02
+  - AS.03
+  - AS.04
+  bootstrap_reasoning: xhigh
+  reasoning:
+    orchestrator:
+      initial: high
+      max: xhigh
+    implementer:
+      initial: xhigh
+      max: xhigh
+    validator:
+      initial: xhigh
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+- id: AS.06
+  title: Interfaz gráfica completa
+  specification: milestones/AS.06.md
+  depends_on:
+  - AS.02
+  - AS.04
+  - AS.05
+  bootstrap_reasoning: high
+  reasoning:
+    orchestrator:
+      initial: medium
+      max: high
+    implementer:
+      initial: high
+      max: xhigh
+    validator:
+      initial: high
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+    screenshots:
+      enabled: true
+      viewports:
+      - width: 1920
+        height: 1080
+      - width: 1366
+        height: 768
+      - width: 390
+        height: 844
+    console_errors: true
+  references:
+  - path: references/UI_REFERENCE.md
+    purpose: expected_ui
+- id: AS.07
+  title: Playwright, evidencias y resultados
+  specification: milestones/AS.07.md
+  depends_on:
+  - AS.03
+  - AS.05
+  - AS.06
+  bootstrap_reasoning: high
+  reasoning:
+    orchestrator:
+      initial: medium
+      max: high
+    implementer:
+      initial: high
+      max: high
+    validator:
+      initial: high
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+    screenshots:
+      enabled: true
+      viewports:
+      - width: 1920
+        height: 1080
+      - width: 1366
+        height: 768
+      - width: 390
+        height: 844
+    console_errors: true
+- id: AS.08
+  title: Validación integral y correcciones
+  specification: milestones/AS.08.md
+  depends_on:
+  - AS.01
+  - AS.02
+  - AS.03
+  - AS.04
+  - AS.05
+  - AS.06
+  - AS.07
+  bootstrap_reasoning: xhigh
+  reasoning:
+    orchestrator:
+      initial: high
+      max: high
+    implementer:
+      initial: high
+      max: xhigh
+    validator:
+      initial: xhigh
+      max: xhigh
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
+    screenshots:
+      enabled: true
+      viewports:
+      - width: 1920
+        height: 1080
+      - width: 1366
+        height: 768
+      - width: 390
+        height: 844
+    console_errors: true
+- id: AS.09
+  title: Instalación, documentación y cierre
+  specification: milestones/AS.09.md
+  depends_on:
+  - AS.08
+  bootstrap_reasoning: high
+  reasoning:
+    orchestrator:
+      initial: medium
+      max: high
+    implementer:
+      initial: high
+      max: high
+    validator:
+      initial: high
+      max: high
+  evidence:
+    test_results: true
+    implementation_report: true
+    validation_report: true
+    git_diff: true
