@@ -197,3 +197,11 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 
 - Si falla la persistencia que marca cuota/eventos como no disponibles, se cierra admisión en memoria y se programa una interrupción de mejor esfuerzo; el resultado no puede declararse durable ni `PAUSED`.
 - Si se observa un hijo nativo no gestionado, se interrumpe el turno propio controlable y se conserva `BLOCKED` por la violación; el hijo no se trata como recurso propio ni se afirma que haya terminado. Las consultas de estado no fuerzan lecturas más frecuentes que el intervalo de polling tras un fallo.
+
+## AS04.1-D36 — Balance final, frescura y parada confirmada
+
+- La monitorización y atribución por autorización sigue hasta que las sesiones propias se reconcilian inactivas. Se registran el snapshot de parada, incrementos y excesos durante `STOPPING`, y la lectura final acotada. Una interrupción confirmada puede coexistir con balance `INCOMPLETE`; no son el mismo estado.
+- Cada snapshot procesa ambas ventanas antes de decidir la parada. Historial de autorización y progreso se conserva en JSON versión 2; v1 se migra sin inventar balances pasados. Ventanas solapadas nunca se suman como consumo total.
+- Reset y edades monotónicas se revalidan en lectura y preflight. Eventos parciales no renuevan ventanas no incluidas ni autorización ordinaria; duplicados/decrementos no renuevan ni reembolsan progreso y esperan reconciliación completa. Las lecturas completas del App Server se serializan y comparten una generación de aceptación entre polling y turnos.
+- El consumo compartido observado durante una pausa se captura una vez al reanudar o reautorizar: queda separado en JSON/CSV, no altera el snapshot final de parada ni sigue acumulándose durante toda la pausa. El ciclo terminal anterior se archiva antes de abrir un nuevo tramo; los gastos de cuenta posteriores no se atribuyen indefinidamente a la ejecución.
+- `PAUSED` exige reconciliar cada sesión gestionada como `idle`, sin turno activo o inicio ambiguo. Sesiones perdidas, actividad desconocida, violaciones durante la parada y errores de persistencia conservan bloqueo o `INTERRUPTION_UNCONFIRMED`; no se cancelan sesiones ajenas. AS.05 debe resolver ownership durable entre procesos y no puede usar el balance de cuenta como atribución exacta por agente.

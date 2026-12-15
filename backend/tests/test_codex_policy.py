@@ -330,6 +330,8 @@ async def test_two_sessions_have_distinct_identity_and_explicit_policy(tmp_path:
 @pytest.mark.asyncio
 async def test_turn_policy_and_ownership_are_enforced(tmp_path: Path) -> None:
     server = RecordingAppServer()
+    gate_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    server.turn_start_gate = lambda *args, **kwargs: gate_calls.append((args, kwargs))
     session = await server.create_session(tmp_path)
     result = await server.start_turn(session.thread_id, "write a marker", effort="low")
 
@@ -340,6 +342,8 @@ async def test_turn_policy_and_ownership_are_enforced(tmp_path: Path) -> None:
     assert turn_call["serviceTierForTurn"] == STANDARD_SERVICE_TIER
     assert turn_call["approvalPolicy"] == "never"
     assert turn_call["clientUserMessageId"]
+    assert gate_calls[0][1]["read_generation"] == 1
+    assert isinstance(gate_calls[0][1]["read_started"], float)
 
     with pytest.raises(SessionOwnershipError):
         await server.start_turn("foreign-thread", "do work", effort="low")
@@ -350,6 +354,28 @@ async def test_turn_policy_and_ownership_are_enforced(tmp_path: Path) -> None:
             session.thread_id, "do work", effort="low", approval_policy="on-request"
         )
     assert [method for method, _ in server.calls].count("turn/start") == 1
+
+
+@pytest.mark.asyncio
+async def test_quota_metadata_reads_receive_serialized_generations() -> None:
+    server = RecordingAppServer()
+    observed: list[tuple[str, int]] = []
+
+    async def metadata_request(method: str, params=None, *, timeout=None, before_send=None):
+        await asyncio.sleep(0.005)
+        observed.append((method, server._quota_metadata_generation))
+        return {"account": {"type": "chatgpt"}} if method == "account/read" else {}
+
+    server._request = metadata_request  # type: ignore[method-assign]
+    first, second = await asyncio.gather(server.read_quota_metadata(), server.read_quota_metadata())
+    assert first[3] == 1
+    assert second[3] == 2
+    assert observed == [
+        ("account/read", 1),
+        ("account/rateLimits/read", 1),
+        ("account/read", 2),
+        ("account/rateLimits/read", 2),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1014,9 +1040,7 @@ async def test_escalation_is_reserved_atomically_across_sessions(tmp_path: Path)
                 if self.read_count == 2:
                     self.both_reading.set()
                 await self.both_reading.wait()
-            return await super()._request(
-                method, params, timeout=timeout, before_send=before_send
-            )
+            return await super()._request(method, params, timeout=timeout, before_send=before_send)
 
     server = BarrierServer()
     workspace_a = tmp_path / "a"
@@ -1205,6 +1229,7 @@ async def test_unmanaged_child_violation_survives_generic_reconciliation(tmp_pat
             break
         await asyncio.sleep(0.001)
     assert session.native_delegation_violation
+    assert session.unmanaged_child_thread_ids == {"unmanaged-child"}
     await server.reconcile_session(session.thread_id)
     assert session.native_delegation_violation
     with pytest.raises(SessionPolicyError, match="role policy is blocked"):

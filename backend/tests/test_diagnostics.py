@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,14 @@ class FakeCodexAppServer(CodexAppServer):
     async def read_rate_limits(self, *, timeout: float | None = None) -> dict[str, Any]:
         self.calls.append("account/rateLimits/read")
         return self.rate_limit_response
+
+    async def read_quota_metadata(
+        self, *, timeout: float | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any], float]:
+        started = asyncio.get_running_loop().time()
+        account = await self.read_account(timeout=timeout)
+        limits = await self.read_rate_limits(timeout=timeout)
+        return account, limits, started
 
     async def list_models(self) -> list[dict[str, Any]]:
         self.calls.append("model/list")
@@ -192,9 +201,7 @@ async def test_budget_mutations_require_local_origin_and_csrf_token(tmp_path: Pa
                 json=budget_body,
                 headers={"Origin": origin},
             )
-            token_response = await client.get(
-                "/api/v1/local-token", headers={"Origin": origin}
-            )
+            token_response = await client.get("/api/v1/local-token", headers={"Origin": origin})
             token = token_response.json()["token"]
             headers = {"Origin": origin, "X-Agent-Studio-Token": token}
             proposal_response = await client.post(

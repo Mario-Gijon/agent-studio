@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,14 +70,31 @@ class FakeQuotaServer:
         self.events: asyncio.Queue[Any] = asyncio.Queue()
         self.account_reads = 0
         self.rate_limit_reads = 0
+        self.fail_quota_reads = False
+        self.interrupt_entered: asyncio.Event | None = None
+        self.interrupt_release: asyncio.Event | None = None
+        self.reconcile_hook: Any = None
+        self.reconcile_count = 0
 
     async def read_account(self, *, timeout: float | None = None) -> dict[str, Any]:
         self.account_reads += 1
+        if self.fail_quota_reads:
+            raise RuntimeError("metadata read failed")
         return {"account": {"type": "chatgpt"}}
 
     async def read_rate_limits(self, *, timeout: float | None = None) -> dict[str, Any]:
         self.rate_limit_reads += 1
+        if self.fail_quota_reads:
+            raise RuntimeError("metadata read failed")
         return self.rate_limits
+
+    async def read_quota_metadata(
+        self, *, timeout: float | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any], float]:
+        started = self.quota_clock() if hasattr(self, "quota_clock") else 100.0
+        account = await self.read_account(timeout=timeout)
+        limits = await self.read_rate_limits(timeout=timeout)
+        return account, limits, started
 
     async def next_event(self, *, timeout: float | None = None) -> Any:
         try:
@@ -97,6 +115,26 @@ class FakeQuotaServer:
     def managed_execution_ids(self) -> tuple[str, ...]:
         return tuple(sorted({getattr(item, "execution_id", "EX.01") for item in self.sessions}))
 
+    async def reconcile_session(self, thread_id: str) -> dict[str, Any]:
+        if not self.connected:
+            raise RuntimeError("transport unavailable")
+        session = next(item for item in self.sessions if item.thread_id == thread_id)
+        self.reconcile_count += 1
+        if callable(self.reconcile_hook):
+            result = self.reconcile_hook(session, self.reconcile_count)
+            if asyncio.iscoroutine(result):
+                await result
+        server_state = getattr(session, "server_thread_state", None)
+        if server_state is None:
+            server_state = "active" if session.active_turn_id is not None else "idle"
+        return {
+            "thread_id": thread_id,
+            "thread_status": {"type": server_state},
+            "turns": [
+                {"turn_id": item.turn_id, "status": item.status} for item in session.turns.values()
+            ],
+        }
+
     def resume_execution_starts(self, execution_id: str) -> None:
         self.resumed.append(execution_id)
 
@@ -106,12 +144,17 @@ class FakeQuotaServer:
         self.interrupt_calls.append((_thread_id, turn_id))
         if not self.connected:
             raise RuntimeError("transport unavailable")
+        if self.interrupt_entered is not None:
+            self.interrupt_entered.set()
+        if self.interrupt_release is not None:
+            await self.interrupt_release.wait()
         session = next(item for item in self.sessions if item.thread_id == _thread_id)
         turn = session.turns[turn_id]
         if self.interrupt_confirmed:
             turn.status = "interrupted"
             turn.terminal_event_seen = True
             session.active_turn_id = None
+            session.server_thread_state = "idle"
             return {
                 "confirmed": True,
                 "interrupt_request_accepted": True,
@@ -176,10 +219,12 @@ async def _authorized_supervisor(
     clock: FakeClock | None = None,
 ) -> tuple[QuotaSupervisor, FakeQuotaServer, dict[str, Any]]:
     chosen_server = server or FakeQuotaServer()
+    selected_clock = clock or FakeClock()
+    chosen_server.quota_clock = selected_clock
     quota = QuotaSupervisor(
         chosen_server,
         data_dir=tmp_path,
-        clock=clock or FakeClock(),
+        clock=selected_clock,
         poll_interval=3600,
     )
     await quota.refresh()
@@ -189,9 +234,7 @@ async def _authorized_supervisor(
         plan_hash="a" * 64,
         windows=_budget_config(),
     )
-    authorized = await quota.authorize_budget(
-        "EX.01", proposal["proposal_id"], proposal["digest"]
-    )
+    authorized = await quota.authorize_budget("EX.01", proposal["proposal_id"], proposal["digest"])
     return quota, chosen_server, authorized
 
 
@@ -212,15 +255,9 @@ def test_quota_normalizer_maps_by_duration_and_uses_codex_bucket_only() -> None:
         lambda value: value["rateLimitsByLimitId"]["codex"]["secondary"].update(
             windowDurationMins=10080
         ),
-        lambda value: value["rateLimitsByLimitId"]["codex"]["primary"].update(
-            usedPercent=True
-        ),
-        lambda value: value["rateLimitsByLimitId"]["codex"]["primary"].update(
-            usedPercent=101
-        ),
-        lambda value: value["rateLimitsByLimitId"]["codex"]["primary"].update(
-            resetsAt=None
-        ),
+        lambda value: value["rateLimitsByLimitId"]["codex"]["primary"].update(usedPercent=True),
+        lambda value: value["rateLimitsByLimitId"]["codex"]["primary"].update(usedPercent=101),
+        lambda value: value["rateLimitsByLimitId"]["codex"]["primary"].update(resetsAt=None),
         lambda value: value.update(ordinaryUsageAllowed="yes"),
     ],
 )
@@ -269,6 +306,24 @@ def test_sparse_event_merges_explicit_window_without_using_position() -> None:
     assert duplicate["windows"] == event["windows"]
 
 
+def test_lower_same_window_event_waits_for_full_read_reconciliation() -> None:
+    current = normalize_rate_limits(_raw_limits(five_hours=50), source="read")
+    lower = merge_rate_limit_event(
+        current,
+        {
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {
+                    "usedPercent": 30,
+                    "windowDurationMins": 300,
+                    "resetsAt": current["windows"]["five_hours"]["reset_epoch"],
+                },
+            }
+        },
+    )
+    assert lower["windows"]["five_hours"] == current["windows"]["five_hours"]
+
+
 @pytest.mark.parametrize(
     ("kwargs", "threshold"),
     [
@@ -278,11 +333,14 @@ def test_sparse_event_merges_explicit_window_without_using_position() -> None:
     ],
 )
 def test_budget_uses_preventive_threshold(kwargs, threshold: float) -> None:
-    assert calculate_window_budget(
-        40,
-        **kwargs,
-        minimum_remaining_points=None,
-    )["stop_increment_points"] == threshold
+    assert (
+        calculate_window_budget(
+            40,
+            **kwargs,
+            minimum_remaining_points=None,
+        )["stop_increment_points"]
+        == threshold
+    )
 
 
 def test_budget_rejects_no_useful_margin_or_incoherent_all_mode() -> None:
@@ -320,9 +378,10 @@ async def test_proposal_authorization_is_explicit_bound_and_persisted(tmp_path: 
     status = await restarted.status(refresh_if_stale=False)
     assert status["available"] is False
     assert status["freshness"]["state"] == "stale"
-    assert restarted.execution("EX.01")["current_authorization_id"] == authorized[
-        "current_authorization_id"
-    ]
+    assert (
+        restarted.execution("EX.01")["current_authorization_id"]
+        == authorized["current_authorization_id"]
+    )
     state = restarted.store.read()
     state["snapshot"]["accountId"] = "synthetic-private-account"
     with pytest.raises(ValueError, match="persisted quota snapshot is invalid"):
@@ -601,9 +660,7 @@ async def test_loss_of_transport_interrupts_owned_turn_but_never_claims_confirma
     server.sessions.append(runtime_session)
     quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
     quota.register_session(_session())
-    quota.turn_start_result(
-        _session(), "client-1", turn_id="turn-1", status="inProgress"
-    )
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
 
     server.connected = False
     await quota.refresh()
@@ -639,15 +696,15 @@ async def test_unmanaged_child_violation_blocks_pause_but_interrupts_owned_paren
     server.sessions.append(runtime_session)
     quota, _server, _ = await _authorized_supervisor(tmp_path, server=server)
     quota.register_session(_session())
-    quota.turn_start_result(
-        _session(), "client-1", turn_id="turn-1", status="inProgress"
-    )
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
 
     result = await quota.request_stop("EX.01", "manual_pause")
     assert result["status"] == "BLOCKED"
     assert server.interrupt_calls == [("thread-owned", "turn-1")]
     assert runtime_session.turns["turn-1"].status == "interrupted"
     assert result["violations"][0]["reason"] == "unmanaged_child_session_observed"
+    assert result["balance"]["phase"] == "INCOMPLETE"
+    assert result["balance"]["attribution_closed_at"] is not None
     await quota.close()
 
 
@@ -719,9 +776,7 @@ async def test_storage_failure_still_blocks_and_interrupts_without_claiming_paus
     server.sessions.append(runtime_session)
     quota, _server, _ = await _authorized_supervisor(tmp_path, server=server)
     quota.register_session(_session())
-    quota.turn_start_result(
-        _session(), "client-1", turn_id="turn-1", status="inProgress"
-    )
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
 
     def fail_update(_mutate):
         from agent_studio.storage import StorageError
@@ -760,9 +815,7 @@ async def test_budget_threshold_interrupts_owned_turn_and_confirms_pause(tmp_pat
     server.sessions.append(session)
     quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
     quota.register_session(_session())
-    quota.turn_start_result(
-        _session(), "client-1", turn_id="turn-1", status="inProgress"
-    )
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
 
     stopped = await quota.request_stop("EX.01", "manual_pause")
     assert stopped["status"] == "PAUSED"
@@ -849,9 +902,7 @@ async def test_accepted_interrupt_without_terminal_confirmation_stays_unconfirme
     server.sessions.append(session)
     quota, _server, _ = await _authorized_supervisor(tmp_path, server=server)
     quota.register_session(_session())
-    quota.turn_start_result(
-        _session(), "client-1", turn_id="turn-1", status="inProgress"
-    )
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
 
     stopped = await quota.request_stop("EX.01", "manual_pause")
     assert stopped["status"] == "INTERRUPTION_UNCONFIRMED"
@@ -891,6 +942,83 @@ async def test_confirmed_pause_requires_fresh_quota_and_explicit_resume(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_pause_consumption_is_recorded_once_and_archived_when_resuming(
+    tmp_path: Path,
+) -> None:
+    quota, server, _ = await _authorized_supervisor(tmp_path)
+    paused = await quota.request_stop("EX.01", "manual_pause")
+    assert paused["status"] == "PAUSED"
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=12,
+        weekly=22,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    await quota.refresh()
+    assert quota.execution("EX.01")["window_progress"]["five_hours"][
+        "cumulative_account_increment_points"
+    ] == 0
+
+    resumed = await quota.resume("EX.01")
+    assert resumed["status"] == "READY"
+    assert server.resumed == ["EX.01"]
+    record = quota.execution("EX.01")
+    assert record["window_progress"]["five_hours"][
+        "cumulative_account_increment_points"
+    ] == 2
+    assert len(record["authorizations"][0]["tracking"]["stop_cycles"]) == 1
+    cycle = record["authorizations"][0]["tracking"]["stop_cycles"][0]
+    assert cycle["interruption_confirmed"] is True
+    assert cycle["final_snapshot"] is not None
+    with quota.usage_path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    pause_rows = [row for row in rows if row["event"] == "account_consumption_during_pause"]
+    assert {row["window"] for row in pause_rows} == {"five_hours", "weekly"}
+    assert all(float(row["account_increment_observed"]) == 2 for row in pause_rows)
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_pause_consumption_at_threshold_is_preserved_and_blocks_resume(
+    tmp_path: Path,
+) -> None:
+    quota, server, _ = await _authorized_supervisor(tmp_path)
+    await quota.request_stop("EX.01", "manual_pause")
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=23,
+        weekly=28,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    await quota.refresh()
+
+    with pytest.raises(BudgetPolicyError, match="no remaining useful capacity"):
+        await quota.resume("EX.01")
+
+    record = quota.execution("EX.01")
+    assert record["status"] == "PAUSED"
+    assert server.resumed == []
+    assert record["window_progress"]["five_hours"][
+        "cumulative_account_increment_points"
+    ] == 13
+    assert record["window_progress"]["weekly"][
+        "cumulative_account_increment_points"
+    ] == 8
+    assert {item["window"] for item in record["stop_causes"]} >= {
+        "five_hours",
+        "weekly",
+    }
+    with quota.usage_path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    pause_rows = [row for row in rows if row["event"] == "account_consumption_during_pause"]
+    assert {row["window"] for row in pause_rows} == {"five_hours", "weekly"}
+    assert all(row["state"] == "PAUSED" for row in pause_rows)
+    await quota.close()
+
+
+@pytest.mark.asyncio
 async def test_usage_history_is_sanitized_and_csv_formatted(tmp_path: Path) -> None:
     quota, _server, _ = await _authorized_supervisor(tmp_path)
     with quota.usage_path.open(encoding="utf-8", newline="") as stream:
@@ -918,9 +1046,7 @@ async def test_concurrent_usage_appends_preserve_every_csv_row(tmp_path: Path) -
         }
         for index in range(1, 13)
     ]
-    await asyncio.gather(
-        *(asyncio.to_thread(quota._append_usage_rows, [row]) for row in rows)
-    )
+    await asyncio.gather(*(asyncio.to_thread(quota._append_usage_rows, [row]) for row in rows))
     with quota.usage_path.open(encoding="utf-8", newline="") as stream:
         saved = list(csv.DictReader(stream))
     assert len(saved) == len(rows)
@@ -931,15 +1057,613 @@ async def test_concurrent_usage_appends_preserve_every_csv_row(tmp_path: Path) -
 @pytest.mark.asyncio
 async def test_restart_marks_running_execution_interruption_unconfirmed(tmp_path: Path) -> None:
     quota, _server, _ = await _authorized_supervisor(tmp_path)
-    quota.store.update(
-        lambda state: _set_running(state)
-    )
+    quota.store.update(lambda state: _set_running(state))
     await quota.close()
     restarted = QuotaSupervisor(FakeQuotaServer(), data_dir=tmp_path)
     await restarted.start()
     assert restarted.execution("EX.01")["status"] == "INTERRUPTION_UNCONFIRMED"
     assert restarted.execution("EX.01")["interruption"]["confirmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_consumption_during_stopping_is_kept_in_the_final_balance(tmp_path: Path) -> None:
+    server = FakeQuotaServer()
+    session = SimpleNamespace(
+        thread_id="thread-owned",
+        execution_id="EX.01",
+        starting_turn=False,
+        start_uncertain=False,
+        event_continuity_valid=True,
+        native_delegation_violation=False,
+        active_turn_id="turn-1",
+        turns={
+            "turn-1": SimpleNamespace(
+                turn_id="turn-1",
+                client_user_message_id="client-1",
+                requested_effort="low",
+                status="inProgress",
+                terminal_event_seen=False,
+            )
+        },
+    )
+    server.sessions.append(session)
+    server.interrupt_entered = asyncio.Event()
+    server.interrupt_release = asyncio.Event()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    quota.register_session(_session())
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
+
+    stop = asyncio.create_task(quota.request_stop("EX.01", "manual_pause"))
+    await server.interrupt_entered.wait()
+    assert quota.execution("EX.01")["status"] == "STOPPING"
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=31,
+        weekly=22,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    await quota.refresh()
+    during_stop = quota.execution("EX.01")
+    assert during_stop["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 21
+    assert during_stop["authorizations"][0]["tracking"]["observed_excess_points"]["five_hours"] == 6
+    server.interrupt_release.set()
+    stopped = await stop
+
+    assert stopped["status"] == "PAUSED"
+    assert stopped["interruption"]["confirmed"] is True
+    assert stopped["balance"]["snapshot_at_stop"]["windows"]["five_hours"]["used_percent"] == 10
+    assert stopped["balance"]["final_snapshot"]["windows"]["five_hours"]["used_percent"] == 31
+    assert stopped["balance"]["final_freshness"] == "fresh"
+    assert stopped["balance"]["attribution_closed_at"] is not None
+    with quota.usage_path.open(newline="", encoding="utf-8") as usage_file:
+        rows = list(csv.DictReader(usage_file))
+    assert any(row["event"] == "account_consumption_during_stop" for row in rows)
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_interrupt_with_failed_final_read_has_incomplete_balance(
+    tmp_path: Path,
+) -> None:
+    server = FakeQuotaServer()
+    session = SimpleNamespace(
+        thread_id="thread-owned",
+        execution_id="EX.01",
+        starting_turn=False,
+        start_uncertain=False,
+        event_continuity_valid=True,
+        native_delegation_violation=False,
+        active_turn_id="turn-1",
+        turns={
+            "turn-1": SimpleNamespace(
+                turn_id="turn-1",
+                client_user_message_id="client-1",
+                requested_effort="low",
+                status="inProgress",
+                terminal_event_seen=False,
+            )
+        },
+    )
+    server.sessions.append(session)
+    server.interrupt_entered = asyncio.Event()
+    server.interrupt_release = asyncio.Event()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    quota.register_session(_session())
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
+
+    stop = asyncio.create_task(quota.request_stop("EX.01", "manual_pause"))
+    await server.interrupt_entered.wait()
+    server.fail_quota_reads = True
+    server.interrupt_release.set()
+    stopped = await stop
+
+    assert stopped["status"] == "PAUSED"
+    assert stopped["interruption"]["confirmed"] is True
+    assert stopped["balance"]["phase"] == "INCOMPLETE"
+    assert stopped["balance"]["final_freshness"] == "incomplete"
+    assert stopped["balance"]["final_snapshot"] is not None
+    assert stopped["balance"]["final_observed_at"] is not None
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_both_window_thresholds_are_recorded_in_one_snapshot(tmp_path: Path) -> None:
+    server = FakeQuotaServer()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=23,
+        weekly=28,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    await quota.refresh()
+    await quota._stop_tasks["EX.01"]
+    record = quota.execution("EX.01")
+
+    assert record["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 13
+    assert record["window_progress"]["weekly"]["cumulative_account_increment_points"] == 8
+    reasons = {item["reason"] for item in record["stop_causes"]}
+    assert {"five_hours_budget_threshold", "weekly_budget_threshold"} <= reasons
+    assert record["stop_reason"] == "five_hours_budget_threshold"
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_reset_in_one_window_keeps_other_window_progress(tmp_path: Path) -> None:
+    server = FakeQuotaServer()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=15,
+        weekly=25,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=int((datetime.now(UTC) + timedelta(days=4)).timestamp()),
+    )
+    await quota.refresh()
+    await quota._stop_tasks["EX.01"]
+    record = quota.execution("EX.01")
+    assert record["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 5
+    assert record["window_progress"]["weekly"]["cumulative_account_increment_points"] == 0
+    assert any(
+        item["reason"] == "weekly_window_reset_unreconciled" for item in record["stop_causes"]
+    )
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_window_does_not_discard_useful_other_window_progress(
+    tmp_path: Path,
+) -> None:
+    quota, _, _ = await _authorized_supervisor(tmp_path)
+    snapshot = json.loads(json.dumps(quota._runtime_snapshot))
+    snapshot["windows"]["five_hours"]["used_percent"] = 101
+    snapshot["windows"]["five_hours"]["remaining_percent"] = -1
+    snapshot["windows"]["weekly"]["used_percent"] = 25
+    snapshot["windows"]["weekly"]["remaining_percent"] = 75
+    quota._apply_snapshot_to_budgets(snapshot)
+    record = quota.execution("EX.01")
+    assert record["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 0
+    assert record["window_progress"]["weekly"]["cumulative_account_increment_points"] == 5
+    assert record["stop_reason"] == "quota_window_unavailable"
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_reauthorization_preserves_old_balance_and_does_not_resume(
+    tmp_path: Path,
+) -> None:
+    server = FakeQuotaServer()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=12,
+        weekly=22,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    await quota.refresh()
+    await quota.request_stop("EX.01", "manual_pause")
+    before = quota.execution("EX.01")
+    previous_auth = before["authorizations"][0]
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=12,
+        weekly=22,
+        five_reset=resets["five_hours"]["reset_epoch"] + 3600,
+        weekly_reset=resets["weekly"]["reset_epoch"] + 3600,
+    )
+    await quota.refresh()
+    proposal = await quota.propose_budget(
+        execution_id="EX.01",
+        project_id="PROJECT.01",
+        plan_hash="a" * 64,
+        windows=_budget_config(five_limit=20, weekly_limit=15),
+    )
+    after = await quota.authorize_budget("EX.01", proposal["proposal_id"], proposal["digest"])
+
+    previous = after["authorizations"][0]
+    current = after["authorizations"][1]
+    assert after["status"] == "PAUSED"
+    assert previous["authorization_id"] == previous_auth["authorization_id"]
+    assert previous["tracking"]["state"] == "SUPERSEDED"
+    assert (
+        previous["tracking"]["latest_progress"]["five_hours"]["cumulative_account_increment_points"]
+        == 2
+    )
+    assert previous["tracking"]["final_snapshot"] is not None
+    assert previous["tracking"]["replacement"]["authorization_id"] == current["authorization_id"]
+    assert previous["tracking"]["stop_cycles"][0]["interruption_confirmed"] is True
+    assert {item["window"] for item in previous["tracking"]["reset_changes"]} == {
+        "five_hours",
+        "weekly",
+    }
+    assert after["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 0
+
+    restarted = QuotaSupervisor(server, data_dir=tmp_path, clock=quota.clock)
+    persisted = restarted.execution("EX.01")
+    assert persisted["authorizations"][0]["authorization_id"] == previous["authorization_id"]
+    assert persisted["authorizations"][0]["tracking"]["replacement"] is not None
+    assert persisted["status"] == "PAUSED"
     await restarted.close()
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_reauthorization_archives_pause_balance_and_external_pause_usage(
+    tmp_path: Path,
+) -> None:
+    server = FakeQuotaServer()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    await quota.request_stop("EX.01", "manual_pause")
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=12,
+        weekly=22,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    await quota.refresh()
+    proposal = await quota.propose_budget(
+        execution_id="EX.01",
+        project_id="PROJECT.01",
+        plan_hash="a" * 64,
+        windows=_budget_config(five_limit=20, weekly_limit=15),
+    )
+    updated = await quota.authorize_budget(
+        "EX.01", proposal["proposal_id"], proposal["digest"]
+    )
+
+    assert updated["status"] == "PAUSED"
+    assert server.resumed == []
+    old_tracking = updated["authorizations"][0]["tracking"]
+    assert old_tracking["latest_progress"]["five_hours"][
+        "cumulative_account_increment_points"
+    ] == 2
+    assert old_tracking["stop_cycles"][0]["final_snapshot"]["windows"]["five_hours"][
+        "used_percent"
+    ] == 10
+    with quota.usage_path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    pause_rows = [row for row in rows if row["event"] == "account_consumption_during_pause"]
+    assert {row["window"] for row in pause_rows} == {"five_hours", "weekly"}
+    assert all(float(row["account_increment_observed"]) == 2 for row in pause_rows)
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_budget_reauthorization_cannot_clear_a_policy_block(tmp_path: Path) -> None:
+    quota, _, _ = await _authorized_supervisor(tmp_path)
+    quota.record_violation("EX.01", "policy_violation", schedule_stop=False)
+    proposal = await quota.propose_budget(
+        execution_id="EX.01",
+        project_id="PROJECT.01",
+        plan_hash="a" * 64,
+        windows=_budget_config(),
+    )
+    with pytest.raises(BudgetPolicyError, match="stop, policy block"):
+        await quota.authorize_budget("EX.01", proposal["proposal_id"], proposal["digest"])
+    assert quota.execution("EX.01")["status"] == "BLOCKED"
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_quota_state_migrates_without_fabricating_old_balance(tmp_path: Path) -> None:
+    quota, server, _ = await _authorized_supervisor(tmp_path)
+    state = quota.store.read()
+    state["schema_version"] = 1
+    record = state["executions"]["EX.01"]
+    record["status"] = "PAUSED"
+    record.pop("balance")
+    record.pop("stop_causes")
+    for authorization in record["authorizations"]:
+        authorization.pop("tracking")
+    quota.store.path.write_text(json.dumps(state), encoding="utf-8")
+
+    migrated = QuotaSupervisor(server, data_dir=tmp_path, clock=quota.clock).store.read()
+    auth = migrated["executions"]["EX.01"]["authorizations"][0]
+    assert migrated["schema_version"] == 2
+    assert migrated["executions"]["EX.01"]["balance"]["phase"] == "INCOMPLETE"
+    assert auth["tracking"]["state"] == "LEGACY_UNAVAILABLE"
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_expired_reset_invalidates_monotonically_fresh_snapshot(tmp_path: Path) -> None:
+    class FakeWall:
+        def __init__(self) -> None:
+            self.value = datetime.now(UTC)
+
+        def __call__(self) -> datetime:
+            return self.value
+
+    wall = FakeWall()
+    clock = FakeClock()
+    server = FakeQuotaServer()
+    five_reset = int((wall.value + timedelta(seconds=5)).timestamp())
+    weekly_reset = int((wall.value + timedelta(seconds=8)).timestamp())
+    server.rate_limits = _raw_limits(five_reset=five_reset, weekly_reset=weekly_reset)
+    quota = QuotaSupervisor(
+        server, data_dir=tmp_path, clock=clock, wall_clock=wall, poll_interval=3600
+    )
+    await quota.refresh()
+    proposal = await quota.propose_budget(
+        execution_id="EX.01",
+        project_id="PROJECT.01",
+        plan_hash=None,
+        windows=_budget_config(),
+    )
+    await quota.authorize_budget("EX.01", proposal["proposal_id"], proposal["digest"])
+    assert quota.view()["available"] is True
+    wall.value += timedelta(seconds=9)
+    view = quota.view()
+    assert view["available"] is False
+    assert view["freshness"]["resets_valid"] is False
+    assert quota.execution("EX.01")["status"] == "STOPPING"
+    await quota._stop_tasks["EX.01"]
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_and_duplicate_events_do_not_refresh_untouched_quota_data(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    quota, server, _ = await _authorized_supervisor(tmp_path, clock=clock)
+    quota._event_task = asyncio.create_task(quota._consume_events())
+    resets = quota.view()["windows"]
+    clock.value = 110
+    event = JsonRpcNotification(
+        "account/rateLimits/updated",
+        {
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {
+                    "usedPercent": 12,
+                    "windowDurationMins": 300,
+                    "resetsAt": resets["five_hours"]["reset_epoch"],
+                },
+            }
+        },
+        received_monotonic=110,
+    )
+    server.events.put_nowait(event)
+    for _ in range(100):
+        if quota.view()["source"] == "event":
+            break
+        await asyncio.sleep(0.005)
+    first = quota.view()
+    assert first["freshness"]["window_age_seconds"]["five_hours"] == 0
+    assert first["freshness"]["window_age_seconds"]["weekly"] == 10
+    assert first["freshness"]["ordinary_usage_age_seconds"] == 10
+
+    clock.value = 120
+    server.events.put_nowait(
+        JsonRpcNotification(
+            event.method,
+            event.params,
+            received_monotonic=120,
+        )
+    )
+    for _ in range(100):
+        if quota._last_event_monotonic == 120:
+            break
+        await asyncio.sleep(0.005)
+    duplicate = quota.view()
+    assert duplicate["freshness"]["window_age_seconds"]["five_hours"] == 10
+    assert duplicate["freshness"]["window_age_seconds"]["weekly"] == 20
+    assert duplicate["freshness"]["ordinary_usage_age_seconds"] == 20
+    clock.value = 231
+    assert quota.view()["available"] is False
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_quota_event_is_not_a_window_observation() -> None:
+    snapshot = normalize_rate_limits(_raw_limits(), source="read")
+    with pytest.raises(QuotaDataError, match="window observation"):
+        merge_rate_limit_event(snapshot, {"rateLimits": {"limitId": "codex"}})
+
+
+@pytest.mark.asyncio
+async def test_full_quota_reads_are_serialized_and_late_older_snapshot_is_ignored(
+    tmp_path: Path,
+) -> None:
+    server = FakeQuotaServer()
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    active = 0
+    maximum_active = 0
+    calls = 0
+
+    async def controlled_read(*, timeout: float | None = None):
+        nonlocal active, maximum_active, calls
+        calls += 1
+        request_number = calls
+        captured = server.rate_limits
+        active += 1
+        maximum_active = max(maximum_active, active)
+        if request_number == 1:
+            first_entered.set()
+            await release_first.wait()
+        active -= 1
+        return {"account": {"type": "chatgpt"}}, captured, quota.clock()
+
+    server.read_quota_metadata = controlled_read  # type: ignore[method-assign]
+    first = asyncio.create_task(quota.refresh())
+    await first_entered.wait()
+    resets = quota.view()["windows"]
+    server.rate_limits = _raw_limits(
+        five_hours=17,
+        weekly=24,
+        five_reset=resets["five_hours"]["reset_epoch"],
+        weekly_reset=resets["weekly"]["reset_epoch"],
+    )
+    second = asyncio.create_task(quota.refresh())
+    await asyncio.sleep(0)
+    assert calls == 1
+    release_first.set()
+    await first
+    await second
+    assert maximum_active == 1
+    assert quota.view()["windows"]["five_hours"]["used_percent"] == 17
+
+    older = normalize_rate_limits(_raw_limits(five_hours=16), source="read")
+    newer = normalize_rate_limits(_raw_limits(five_hours=18), source="read")
+    assert await quota._accept_full_snapshot(newer, read_started=200, generation=100)
+    accepted = await quota._accept_full_snapshot(older, read_started=199, generation=101)
+    assert accepted is False
+    assert quota.view()["windows"]["five_hours"]["used_percent"] == 18
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_server_active_session_without_local_active_turn_is_not_paused(
+    tmp_path: Path,
+) -> None:
+    server = FakeQuotaServer()
+    session = SimpleNamespace(
+        thread_id="thread-owned",
+        execution_id="EX.01",
+        starting_turn=False,
+        start_uncertain=False,
+        event_continuity_valid=True,
+        native_delegation_violation=False,
+        active_turn_id=None,
+        turns={},
+        server_thread_state="active",
+    )
+    server.sessions.append(session)
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    quota.register_session(_session())
+
+    stopped = await quota.request_stop("EX.01", "manual_pause")
+    assert stopped["status"] == "INTERRUPTION_UNCONFIRMED"
+    assert stopped["interruption"]["confirmed"] is False
+    assert server.interrupt_calls == []
+    assert any(
+        item.get("status") == "active_session_without_owned_turn"
+        for item in stopped["interruption"]["outcomes"]
+    )
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_violation_during_final_reconciliation_cannot_be_overwritten(
+    tmp_path: Path,
+) -> None:
+    server = FakeQuotaServer()
+    session = SimpleNamespace(
+        thread_id="thread-owned",
+        execution_id="EX.01",
+        starting_turn=False,
+        start_uncertain=False,
+        event_continuity_valid=True,
+        native_delegation_violation=False,
+        active_turn_id="turn-1",
+        turns={
+            "turn-1": SimpleNamespace(
+                turn_id="turn-1",
+                client_user_message_id="client-1",
+                requested_effort="low",
+                status="inProgress",
+                terminal_event_seen=False,
+            )
+        },
+    )
+    server.sessions.append(session)
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    quota.register_session(_session())
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
+
+    def violate_on_second_reconcile(runtime_session: Any, count: int) -> None:
+        if count == 2:
+            quota.record_violation(
+                "EX.01",
+                "unmanaged_child_session_observed",
+                runtime_session.thread_id,
+                schedule_stop=False,
+            )
+
+    server.reconcile_hook = violate_on_second_reconcile
+    stopped = await quota.request_stop("EX.01", "manual_pause")
+    assert stopped["status"] == "BLOCKED"
+    assert stopped["interruption"]["confirmed"] is False
+    assert stopped["violations"]
+    await quota.close()
+
+
+@pytest.mark.parametrize("fail_stage", ["reconcile", "finish"])
+@pytest.mark.asyncio
+async def test_storage_failure_during_reconciliation_or_final_balance_stays_unconfirmed(
+    tmp_path: Path, fail_stage: str
+) -> None:
+    server = FakeQuotaServer()
+    session = SimpleNamespace(
+        thread_id="thread-owned",
+        execution_id="EX.01",
+        starting_turn=False,
+        start_uncertain=False,
+        event_continuity_valid=True,
+        native_delegation_violation=False,
+        active_turn_id="turn-1",
+        turns={
+            "turn-1": SimpleNamespace(
+                turn_id="turn-1",
+                client_user_message_id="client-1",
+                requested_effort="low",
+                status="inProgress",
+                terminal_event_seen=False,
+            )
+        },
+    )
+    server.sessions.append(session)
+    quota, server, _ = await _authorized_supervisor(tmp_path, server=server)
+    quota.register_session(_session())
+    quota.turn_start_result(_session(), "client-1", turn_id="turn-1", status="inProgress")
+    if fail_stage == "reconcile":
+
+        def fail_reconcile(*_args, **_kwargs):
+            from agent_studio.storage import StorageError
+
+            raise StorageError("simulated reconciliation persistence failure")
+
+        quota._reconcile_persisted_session_state = fail_reconcile  # type: ignore[method-assign]
+    else:
+        original_update = quota.store.update
+
+        def fail_finish_update(mutate):
+            if getattr(mutate, "__name__", "") == "finish":
+                from agent_studio.storage import StorageError
+
+                raise StorageError("simulated final balance persistence failure")
+            return original_update(mutate)
+
+        quota.store.update = fail_finish_update  # type: ignore[method-assign]
+    stopped = await quota.request_stop("EX.01", "manual_pause")
+    assert stopped["status"] == "INTERRUPTION_UNCONFIRMED"
+    assert stopped["interruption"]["confirmed"] is False
+    assert quota.store.read()["executions"]["EX.01"]["status"] == "STOPPING"
+    await quota.close()
+
+
+@pytest.mark.asyncio
+async def test_quota_snapshot_persistence_failure_closes_runtime_admission(tmp_path: Path) -> None:
+    quota, server, _ = await _authorized_supervisor(tmp_path)
+
+    def fail_update(_mutate):
+        from agent_studio.storage import StorageError
+
+        raise StorageError("simulated quota snapshot write failure")
+
+    quota.store.update = fail_update  # type: ignore[method-assign]
+    status = await quota.refresh()
+    assert status["available"] is False
+    assert quota._runtime_blocked_executions == {"EX.01"}
+    assert server.blocked[-1] == ("EX.01", "quota_state_persistence_failed")
+    await quota.close()
 
 
 def _set_running(state: dict[str, Any]) -> dict[str, Any]:

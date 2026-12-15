@@ -50,7 +50,7 @@ DEFAULT_COMMAND = (
 )
 TurnEventHandler = Callable[[JsonRpcNotification], Awaitable[None]]
 SessionRegisteredHandler = Callable[["ManagedSession"], None]
-TurnStartGate = Callable[["ManagedSession", str, dict[str, Any], str, float], None]
+TurnStartGate = Callable[..., None]
 TurnStartResultHandler = Callable[["ManagedSession", str, str | None, str], None]
 TurnStartDispatchGuard = Callable[["ManagedSession", str, str], None]
 SessionViolationHandler = Callable[["ManagedSession", str], None]
@@ -111,6 +111,7 @@ class ManagedSession:
     workspace_scope_confirmed: bool = False
     native_delegation_config_requested: bool = True
     native_delegation_violation: bool = False
+    unmanaged_child_thread_ids: set[str] = field(default_factory=set)
     hooks_inventory_checked: bool = False
     hooks_policy_confirmed: bool = False
     hooks_policy_violation: bool = False
@@ -207,6 +208,8 @@ class CodexAppServer:
         self._sessions_by_local_id: dict[str, ManagedSession] = {}
         self._milestone_escalations: dict[tuple[str, str, str], EscalationReservation] = {}
         self._escalation_lock = asyncio.Lock()
+        self._quota_metadata_lock = asyncio.Lock()
+        self._quota_metadata_generation = 0
         self.session_registered_handler: SessionRegisteredHandler | None = None
         self.turn_start_gate: TurnStartGate | None = None
         self.turn_start_result_handler: TurnStartResultHandler | None = None
@@ -334,21 +337,43 @@ class CodexAppServer:
             self.last_error = rpc.transport_error if rpc is not None else "disconnected"
             raise CodexUnavailableError("Codex App Server transport is unavailable")
         try:
-            return await rpc.request(
-                method, params, timeout=timeout, before_send=before_send
-            )
+            return await rpc.request(method, params, timeout=timeout, before_send=before_send)
         except Exception:
             if not rpc.is_running:
                 self.last_error = rpc.transport_error or "disconnected"
             raise
 
     async def read_account(self, *, timeout: float | None = None) -> dict[str, Any]:
-        response = await self._request("account/read", {"refreshToken": False}, timeout=timeout)
+        async with self._quota_metadata_lock:
+            response = await self._request("account/read", {"refreshToken": False}, timeout=timeout)
         return response if isinstance(response, dict) else {}
 
     async def read_rate_limits(self, *, timeout: float | None = None) -> dict[str, Any]:
-        response = await self._request("account/rateLimits/read", {}, timeout=timeout)
+        async with self._quota_metadata_lock:
+            response = await self._request("account/rateLimits/read", {}, timeout=timeout)
         return response if isinstance(response, dict) else {}
+
+    async def read_quota_metadata(
+        self, *, timeout: float | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any], float, int]:
+        """Serialize complete account/quota reads with all individual metadata reads."""
+        async with self._quota_metadata_lock:
+            started = asyncio.get_running_loop().time()
+            self._quota_metadata_generation += 1
+            generation = self._quota_metadata_generation
+            account, rate_limits = await asyncio.wait_for(
+                asyncio.gather(
+                    self._request("account/read", {"refreshToken": False}, timeout=timeout),
+                    self._request("account/rateLimits/read", {}, timeout=timeout),
+                ),
+                timeout=timeout,
+            )
+        return (
+            account if isinstance(account, dict) else {},
+            rate_limits if isinstance(rate_limits, dict) else {},
+            started,
+            generation,
+        )
 
     async def list_models(self) -> list[dict[str, Any]]:
         models: list[dict[str, Any]] = []
@@ -726,13 +751,14 @@ class CodexAppServer:
                         raise SessionPolicyError(
                             "managed turn dispatch guard is unavailable; inference is disabled"
                         )
-                    raw_limits, quota_read_started = quota_read
+                    raw_limits, quota_read_started, quota_read_generation = quota_read
                     self.turn_start_gate(
                         session,
                         effort,
                         raw_limits,
                         client_message_id,
-                        quota_read_started,
+                        read_started=quota_read_started,
+                        read_generation=quota_read_generation,
                     )
                     params = {
                         "threadId": thread_id,
@@ -1497,9 +1523,14 @@ class CodexAppServer:
 
     async def _assert_inference_preconditions(
         self, session: ManagedSession, effort: str
-    ) -> tuple[dict[str, Any], float]:
+    ) -> tuple[dict[str, Any], float, int]:
         try:
-            account_response = await self._request("account/read", {"refreshToken": False})
+            (
+                account_response,
+                limits,
+                quota_read_started,
+                quota_read_generation,
+            ) = await self.read_quota_metadata()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1510,14 +1541,6 @@ class CodexAppServer:
             self._signal_preflight_failure(session, "ordinary_usage_not_authorized")
             raise SessionPolicyError("inference requires the existing ChatGPT account session")
 
-        quota_read_started = asyncio.get_running_loop().time()
-        try:
-            limits = await self._request("account/rateLimits/read", {})
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._signal_preflight_failure(session, "quota_read_unavailable")
-            raise SessionPolicyError("quota authorization could not be verified") from exc
         if not isinstance(limits, dict) or limits.get("ordinaryUsageAllowed") is not True:
             self._signal_preflight_failure(session, "ordinary_usage_not_authorized")
             raise SessionPolicyError("Codex ordinary usage is not currently authorized")
@@ -1553,7 +1576,7 @@ class CodexAppServer:
         if not self._global_events.continuity_valid:
             self._signal_preflight_failure(session, "quota_event_continuity_lost")
             raise SessionPolicyError("global account event continuity needs quota reconciliation")
-        return limits, quota_read_started
+        return limits, quota_read_started, quota_read_generation
 
     def _signal_preflight_failure(self, session: ManagedSession, reason: str) -> None:
         handler = self.inference_preflight_failure_handler
@@ -1624,8 +1647,7 @@ class CodexAppServer:
                         if event.method.startswith(GLOBAL_METHOD_PREFIXES):
                             if event.method == "account/rateLimits/updated":
                                 self.latest_quota_event_monotonic = (
-                                    event.received_monotonic
-                                    or asyncio.get_running_loop().time()
+                                    event.received_monotonic or asyncio.get_running_loop().time()
                                 )
                             if not self._global_events.publish(event):
                                 self.last_error = "global_event_stream_invalidated"
@@ -1643,6 +1665,7 @@ class CodexAppServer:
                         if parent is not None and event.method == "thread/started":
                             parent.event_continuity_valid = False
                             parent.native_delegation_violation = True
+                            parent.unmanaged_child_thread_ids.add(thread_id)
                             self._record_policy_violation(
                                 parent, "unmanaged child session observed"
                             )

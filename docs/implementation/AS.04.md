@@ -1,6 +1,6 @@
 # AS.04 — Cuotas, presupuestos e interrupciones
 
-**Estado:** implementado; pendiente de revisión externa. Base revisada: `151e76eea41f398eba83fb8cc5a52b45ac4ad1fb`. La corrección separada de esfuerzo vigente está en `d846a1c746ddce4cb8181afc2909032028386b1`.
+**Estado:** AS.04 y la consolidación AS.04.1 implementados; revisión externa pendiente. Base AS.04: `151e76eea41f398eba83fb8cc5a52b45ac4ad1fb`. Corrección separada de esfuerzo vigente: `d846a1c746ddce4cb8181afc2909032028386b1`. Los casos límite de consumo, frescura y parada están registrados en [AS.04.1](AS.04.1.md).
 
 ## Servicio y política
 
@@ -15,20 +15,21 @@
 
 - Estados persistidos: `READY`, `RUNNING`, `STOPPING`, `PAUSED`, `INTERRUPTION_UNCONFIRMED` y `BLOCKED`. El supervisor bloquea primero nuevos turnos y luego espera inicios pendientes, reconcilia e interrumpe solo sesiones/turnos que pertenecen a la ejecución.
 - `PAUSED` exige evidencia terminal del turno objetivo y ausencia de trabajo activo/ambiguo en todas las sesiones gestionadas. Aceptación de `turn/interrupt` sin evento terminal no basta. Si se observa un hijo no gestionado, se interrumpe el turno de la sesión propia cuando es controlable, pero la ejecución queda `BLOCKED` por la violación y no se afirma que el hijo haya terminado. Una desconexión o pérdida de propiedad queda no confirmada. No se termina ningún proceso Codex externo.
+- AS.04.1 mantiene seguimiento mientras el estado es `STOPPING`, registra ambas ventanas del mismo snapshot, conserva balances por autorización y separa confirmación de interrupción de frescura del balance final. Cada sesión se reconcilia como realmente inactiva antes de `PAUSED`; fallos de persistencia mantienen la admisión cerrada.
 - Estado versionado JSON y `usage.csv` viven bajo `XDG_DATA_HOME/agent-studio/`; no se guardan credenciales ni datos de cuenta. JSON usa `AtomicJsonStore`; CSV usa lock de proceso/hilo, modo privado y límite de 5 MiB. Si el CSV no puede crecer o el estado no puede persistirse, se cierra admisión y se intenta interrumpir en memoria; el resultado sigue no confirmado porque no pudo quedar durable. También un fallo al marcar una lectura/eventos como no disponibles cierra admisión antes del intento de interrupción. Un reinicio convierte trabajo `RUNNING` en no confirmado y no reanuda automáticamente.
 - API: `/api/v1/quotas/status`, `/api/v1/budgets/proposals`, `/api/v1/budgets/{id}`, `/authorize`, `/pause` y `/resume`; `/api/v1/codex/quotas` conserva la vista de diagnóstico. Las mutaciones requieren protección local Origin/token. El frontend no cambió.
 
 ## Evidencia, límites y criterios
 
 - Se validó una vez el App Server local 0.175.0 mediante lecturas sin inferencia: transporte conectado, snapshot del bucket codex con ambas ventanas y Luna disponible. Se imprimieron solo indicadores booleanos; no se conservaron ni publicaron porcentajes, reinicios o datos de cuenta. **Turnos reales nuevos: 0.** Se reutiliza la evidencia de cancelación individual real de AS.01.1.
-- Las pruebas nuevas usan datos sintéticos y cubren normalización, eventos duplicados/antiguos, propuestas/autorización, umbrales de ambas ventanas, margen/reserva, cuota completa, decremento sin reembolso, reset, gates de inicio/envío, desconexión, pausa/reanudación, varias sesiones propias, sesión externa intacta, hijo no gestionado, fallo de persistencia, reinicio y CSV concurrente.
+- Las pruebas usan datos sintéticos y cubren normalización, eventos parciales/duplicados/antiguos, propuestas/autorización, umbrales de ambas ventanas, margen/reserva, cuota completa, decremento sin reembolso, reset, gates de inicio/envío, desconexión, pausa/reanudación, sesiones propias, sesión externa intacta, hijo no gestionado, fallos de persistencia, reinicio y CSV concurrente. La evidencia de regresión AS.04.1 está en [AS.04.1](AS.04.1.md).
 - Los porcentajes de cuenta se actualizan por polling/eventos y puede haber consumo externo o inferencia en vuelo; no existe un hard cap exacto. Los eventos no son un log durable. Si el estado local se vuelve ilegible, no se puede recuperar propiedad entre procesos; se mantiene bloqueado. Procesos externos al App Server y uso de credenciales por esos procesos siguen fuera de la observabilidad demostrada.
 - **AS04-AC01 — Cumplido con límite:** contrato 0.175.0 comprobado sin inferencia; mapeo de dos ventanas y eventos sintéticos cubiertos. La frescura de respuestas reales no equivale a una garantía de cuota reservada.
 - **AS04-AC02 — Cumplido:** fórmula preventiva, ventanas, todo incluido, límite pequeño, reserva, consumo compartido y primera condición cubierta por simulación.
 - **AS04-AC03 — Cumplido:** reset, stale, ventana inválida, uso ordinario false/null, desconexión y lectura/evento fuera de orden bloquean inicios; el baseline histórico no se reembolsa.
 - **AS04-AC04 — Cumplido con límite:** pruebas simuladas confirman pausa de varias sesiones propias, no confirmación sin terminal, desconexión y bloqueo por hijo no gestionado; cancelación individual real se reutiliza de AS.01.1. No se hicieron turnos nuevos ni se pretende controlar procesos externos.
 - **AS04-AC05 — Cumplido:** pausa/reanudación manual solo con reconciliación, cuota fresca y presupuesto vigente; no se renueva ni inicia trabajo automáticamente. No se modifica el worktree.
-- **AS04-AC06 — Cumplido por simulación y suite:** regresiones de política, persistencia, fallos de escritura, hijos no gestionados y runtime; `./scripts/check.sh` pasó con 175 pruebas backend, Ruff, TypeScript, oxlint, build Vite y diff checks. No se consumió cuota con inferencia.
+- **AS04-AC06 — Cumplido por simulación y suite:** la suite inicial pasó con 175 pruebas; AS.04.1 añade regresiones específicas y vuelve a ejecutar `./scripts/check.sh`. El resultado final se consigna en [AS.04.1](AS.04.1.md). No se consumió cuota con inferencia.
 
 ## Responsabilidades posteriores
 

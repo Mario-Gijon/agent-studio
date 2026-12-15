@@ -2,7 +2,7 @@
 
 **Hito actual:** AS.04 — Cuotas, presupuestos e interrupciones
 
-**Estado:** AS.01 y AS.02 aceptados externamente. AS.03 aceptado como base para continuar, con AC01 y AC03 parciales. AS.04 implementado en `feat/agent-studio-mvp`; revisión externa pendiente. AS.05 no iniciado. La autonomía continúa deshabilitada.
+**Estado:** AS.01 y AS.02 aceptados externamente. AS.03 aceptado como base para continuar, con AC01 y AC03 parciales. AS.04.1 corrige los casos de revisión sobre cuotas e interrupciones; revisión externa pendiente. AS.05 no iniciado. La autonomía continúa deshabilitada.
 
 **Rama:** `feat/agent-studio-mvp`
 
@@ -15,7 +15,8 @@
 ## Resultado
 
 - AS.04 incorpora normalización estricta de cuota `codex` por duración de ventana, lectura/eventos con frescura y reconciliación, presupuesto explícito por ventana, bloqueo en la ruta efectiva de `turn/start`, pausa con cancelación verificable y persistencia XDG/CSV. Evidencia y límites están en [AS.04.md](AS.04.md).
-- La lectura real de metadatos 0.175.0 confirmó transporte, Luna y ambas ventanas, sin exponer datos personales. No se iniciaron turnos de inferencia nuevos. La suite final pasó con 175 pruebas backend, Ruff, TypeScript, oxlint, build Vite y diff checks; los commits y SHA remoto se informan en el cierre de AS.04.
+- La lectura real de metadatos 0.175.0 confirmó transporte, Luna y ambas ventanas, sin exponer datos personales. No se iniciaron turnos de inferencia nuevos. La suite base de AS.04 pasó con 175 pruebas; el chequeo final de AS.04.1 pasó con 197 pruebas backend, Ruff, TypeScript, oxlint, build Vite y ambos diff checks.
+- AS.04.1 registra balances durante `STOPPING`, autorización histórica, frescura por ventana/reset, serialización de lecturas completas y confirmación de inactividad por sesión. La documentación y los resultados de la suite actualizada están en [AS.04.1](AS.04.1.md); turnos reales nuevos: 0.
 - Corrección separada: continuaciones conservan esfuerzo escalado vigente; inicio ambiguo conserva la reserva, y renovaciones de sesión reutilizan estado backend en memoria. AS.05 debe persistirla entre reinicios.
 - La cuota observada es compartida con otras sesiones y no es una medición exacta por agente ni un hard cap. No se habilita autonomía ni se acepta implícitamente el riesgo de procesos externos.
 
