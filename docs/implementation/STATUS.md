@@ -16,7 +16,7 @@
 - La desactivación multi-agent se solicita en hilo y se exige por flags del proceso; la configuración por hilo no es devuelta por Codex. La lista real de hooks se consultó una vez sin inferencia: cero hooks habilitados, warnings o errores en el workspace temporal. Un hijo, hook o inventario inseguro bloquea la sesión.
 - Hay seis contratos JSON de tareas/resultados/contexto más el manifiesto de perfiles. La comparación de snapshots Git detecta cambios de rol y permite validar identidad/árbol exacto del Validator; aún no implementa autorización ni cierre de hitos. Los scripts de comprobación están limitados y reportan hashes, tiempos y exit codes.
 - Autonomía sigue bloqueada: el protocolo no confirma el esfuerzo efectivo ni la configuración de multi-agent por hilo, y `workspace-write` no impide técnicamente lanzar procesos externos. No se realizaron inferencias reales nuevas (0 turnos).
-- Resultados, limitaciones y criterios AS03-AC01–AC06: `docs/implementation/AS.03.md`. Validación final y SHAs se añadirán al cerrar la ejecución.
+- `./scripts/check.sh` pasó con 118 pruebas backend, Ruff, TypeScript, oxlint, build Vite y `git diff --check`; también pasaron `git diff --cached --check` y el build del wheel (13 skills y 8 esquemas). Se hizo una consulta real sin inferencia a `hooks/list`; turnos reales nuevos: 0. La evidencia y el estado individual AS03-AC01–AC06 están en `docs/implementation/AS.03.md`.
 
 ## Continuidad
 
