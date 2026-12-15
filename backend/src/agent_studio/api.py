@@ -1,53 +1,184 @@
-"""Local-only FastAPI diagnostic endpoints."""
+"""Local-only API for diagnostics and deterministic project preparation."""
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agent_studio.codex.app_server import CodexAppServer, CodexUnavailableError
 from agent_studio.codex.service import CodexDiagnostics
+from agent_studio.local_security import (
+    ALLOWED_UI_ORIGINS,
+    LocalApiToken,
+    LocalAuthorizationError,
+    agent_data_dir,
+    origin_is_allowed,
+)
+from agent_studio.plans.importer import (
+    MAX_ARCHIVE_BYTES,
+    MAX_SINGLE_FILE_BYTES,
+    MAX_TOTAL_UNCOMPRESSED_BYTES,
+    PlanImportError,
+    PlanSnapshotStore,
+    validate_uploaded_entries,
+    validate_zip,
+)
+from agent_studio.projects.git import GitOperationError
+from agent_studio.projects.registry import (
+    DuplicateProjectError,
+    ProjectError,
+    ProjectNotFoundError,
+    ProjectRegistry,
+    SettingsService,
+)
+from agent_studio.projects.service import PreparationError, PreparationService, ProjectPlanService
+from agent_studio.projects.state import OperationStore
+from agent_studio.storage import StorageError
 
 ServerFactory = Callable[[], CodexAppServer]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+
+class ProjectCreate(StrictModel):
+    path: str = Field(min_length=1, max_length=4096)
+    name: str | None = Field(default=None, max_length=128)
+    description: str = Field(default="", max_length=2000)
+
+
+class ProjectPatch(StrictModel):
+    name: str | None = Field(default=None, max_length=128)
+    description: str | None = Field(default=None, max_length=2000)
+
+
+class PlanFolderEntry(StrictModel):
+    path: str = Field(min_length=1, max_length=4096)
+    content_base64: str = Field(max_length=14 * 1024 * 1024)
+
+
+class PlanFolderImport(StrictModel):
+    source_name: str = Field(default="folder-upload", max_length=255)
+    files: list[PlanFolderEntry] = Field(min_length=1, max_length=512)
+
+
+class PreparationRequest(StrictModel):
+    snapshot_id: str
+    base_ref: str = Field(min_length=1, max_length=255)
+    target_branch: str = Field(min_length=1, max_length=255)
+    branch_mode: str
+    remote: str | None = Field(default=None, max_length=255)
+
+
+class AuthorizePreparation(StrictModel):
+    authorization_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CheckpointRequest(StrictModel):
+    files: list[str] = Field(min_length=1, max_length=256)
+    message: str = Field(min_length=1, max_length=512)
+
+
+class CheckpointCommit(CheckpointRequest):
+    authorization_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class PushCommit(StrictModel):
+    authorization_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class RecoveryBranch(StrictModel):
+    branch: str = Field(min_length=1, max_length=255)
+    source_sha: str = Field(pattern=r"^[0-9a-fA-F]{40,64}$")
+
+
+class RecoveryRevert(StrictModel):
+    commit_sha: str = Field(pattern=r"^[0-9a-fA-F]{40,64}$")
+
+
+class SettingsPatch(StrictModel):
+    worktree_root: str | None = Field(default=None, max_length=4096)
+    protected_branches: list[str] | None = Field(default=None, max_length=128)
 
 
 def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        projects = ProjectRegistry()
+        settings = SettingsService()
+        snapshots = PlanSnapshotStore(agent_data_dir())
+        app.state.local_token = LocalApiToken()
+        app.state.projects = projects
+        app.state.settings = settings
+        app.state.plans = ProjectPlanService(snapshots, projects)
+        app.state.operations = OperationStore()
+        app.state.preparations = PreparationService(
+            projects,
+            settings,
+            snapshots,
+            app.state.operations,
+        )
         server = server_factory()
         app.state.codex_server = server
         app.state.codex_diagnostics = CodexDiagnostics(server)
         try:
             await server.start()
         except CodexUnavailableError:
-            # Backend health is independent of whether the optional local CLI is ready.
+            # Local project operations work without a running Codex CLI.
             pass
         try:
             yield
         finally:
             await server.close()
 
-    app = FastAPI(title="Agent Studio local API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Agent Studio local API", version="0.2.0", lifespan=lifespan)
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["127.0.0.1", "localhost", "testserver"],
+        allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"],
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
-        allow_methods=["GET"],
-        allow_headers=["Accept", "Content-Type"],
+        allow_origins=sorted(ALLOWED_UI_ORIGINS),
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Accept", "Content-Type", "X-Agent-Studio-Token"],
         allow_credentials=False,
     )
+
+    @app.exception_handler(StorageError)
+    async def storage_error(_request: Request, _exc: StorageError) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Local Agent Studio storage is unavailable"},
+        )
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "agent-studio-backend"}
+
+    @app.get("/api/v1/local-token")
+    async def local_token(request: Request, response: Response) -> dict[str, str]:
+        _require_allowed_origin(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        try:
+            token = request.app.state.local_token.get_or_create()
+        except LocalAuthorizationError as exc:
+            raise HTTPException(
+                status_code=503, detail="Local API authorization is unavailable"
+            ) from exc
+        return {"token": token}
 
     @app.get("/api/v1/codex/status")
     async def codex_status(request: Request) -> dict[str, Any]:
@@ -59,8 +190,7 @@ def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
             return await _diagnostics(request).luna_model()
         except Exception as exc:
             raise HTTPException(
-                status_code=503,
-                detail="Codex model catalog is unavailable",
+                status_code=503, detail="Codex model catalog is unavailable"
             ) from exc
 
     @app.get("/api/v1/codex/quotas")
@@ -70,7 +200,310 @@ def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Codex quota data is unavailable") from exc
 
+    @app.get("/api/v1/projects")
+    def list_projects(request: Request) -> dict[str, Any]:
+        return {"projects": [item.as_dict() for item in _projects(request).list()]}
+
+    @app.post("/api/v1/projects", status_code=201)
+    def register_project(body: ProjectCreate, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            project = _projects(request).register(
+                body.path,
+                name=body.name,
+                description=body.description,
+            )
+        except DuplicateProjectError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ProjectError, GitOperationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return project.as_dict()
+
+    @app.get("/api/v1/projects/{project_id}")
+    def get_project(project_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return _projects(request).review_git(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ProjectError, GitOperationError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/projects/{project_id}")
+    def update_project(project_id: str, body: ProjectPatch, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            project = _projects(request).update_metadata(
+                project_id,
+                name=body.name,
+                description=body.description,
+            )
+            return project.as_dict()
+        except ProjectError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/projects/{project_id}", status_code=204)
+    def retire_project(project_id: str, request: Request) -> None:
+        _require_mutation(request)
+        try:
+            _projects(request).retire(project_id)
+        except ProjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/settings")
+    def get_settings(request: Request) -> dict[str, Any]:
+        return request.app.state.settings.get()
+
+    @app.patch("/api/v1/settings")
+    def patch_settings(body: SettingsPatch, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.settings.update(
+                worktree_root=body.worktree_root,
+                protected_branches=body.protected_branches,
+            )
+        except ProjectError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/plans")
+    def list_plans(project_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return {"plans": _plans(request).list(project_id)}
+        except ProjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/projects/{project_id}/plans/archive", status_code=201)
+    async def import_plan_archive(project_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        archive = await _read_body_limited(request, MAX_ARCHIVE_BYTES)
+        try:
+            validated = await run_in_threadpool(validate_zip, archive)
+            snapshot = await run_in_threadpool(
+                _plans(request).import_validated,
+                project_id,
+                validated,
+                request.headers.get("x-plan-source-name", "plan.zip"),
+            )
+        except PlanImportError as exc:
+            raise HTTPException(
+                status_code=422, detail={"message": str(exc), "issues": exc.issues}
+            ) from exc
+        except ProjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return snapshot
+
+    @app.post("/api/v1/projects/{project_id}/plans/folder", status_code=201)
+    async def import_plan_folder(project_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        raw = await _read_body_limited(request, 68 * 1024 * 1024)
+        try:
+            value = json.loads(raw)
+            body = PlanFolderImport.model_validate(value)
+            entries: list[tuple[str, bytes]] = []
+            total = 0
+            for entry in body.files:
+                try:
+                    content = base64.b64decode(entry.content_base64, validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    raise PlanImportError("Folder entry has invalid base64 content") from exc
+                total += len(content)
+                if len(content) > MAX_SINGLE_FILE_BYTES or total > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise PlanImportError("Folder import exceeds plan file size limits")
+                entries.append((entry.path, content))
+            validated = await run_in_threadpool(validate_uploaded_entries, entries)
+            snapshot = await run_in_threadpool(
+                _plans(request).import_validated,
+                project_id,
+                validated,
+                body.source_name,
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            if isinstance(exc, PlanImportError):
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail="Folder plan payload is invalid") from exc
+        except ProjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return snapshot
+
+    @app.get("/api/v1/projects/{project_id}/plans/{snapshot_id}")
+    def get_plan(project_id: str, snapshot_id: str, request: Request) -> dict[str, Any]:
+        try:
+            record, validated = _plans(request).verify(project_id, snapshot_id)
+        except PlanImportError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "snapshot": record,
+            "manifest": validated.manifest,
+            "topological_order": validated.topological_order,
+        }
+
+    @app.get("/api/v1/preparations")
+    def list_preparations(request: Request, project_id: str | None = None) -> dict[str, Any]:
+        return {"preparations": request.app.state.preparations.list_preparations(project_id)}
+
+    @app.post("/api/v1/projects/{project_id}/preparations", status_code=201)
+    def propose_preparation(
+        project_id: str, body: PreparationRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.propose(
+                project_id,
+                body.snapshot_id,
+                base_ref=body.base_ref,
+                target_branch=body.target_branch,
+                branch_mode=body.branch_mode,
+                remote=body.remote,
+            )
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/v1/preparations/{preparation_id}")
+    def get_preparation(preparation_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return request.app.state.preparations.get_preparation(preparation_id)
+        except PreparationError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/preparations/{preparation_id}/git")
+    def review_preparation_git(preparation_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return request.app.state.preparations.git_review(preparation_id)
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/authorize")
+    def authorize_preparation(
+        preparation_id: str, body: AuthorizePreparation, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.authorize(
+                preparation_id, body.authorization_digest
+            )
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/worktree")
+    def create_worktree(preparation_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.create_worktree(preparation_id)
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/checkpoint-preview")
+    def preview_checkpoint(
+        preparation_id: str, body: CheckpointRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.checkpoint_preview(
+                preparation_id, body.files, body.message
+            )
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/checkpoints", status_code=201)
+    def create_checkpoint(
+        preparation_id: str, body: CheckpointCommit, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.create_checkpoint(
+                preparation_id,
+                files=body.files,
+                message=body.message,
+                authorization_digest=body.authorization_digest,
+            )
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/push-preview")
+    def preview_push(preparation_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.push_preview(preparation_id)
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/push")
+    def push(preparation_id: str, body: PushCommit, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.push(preparation_id, body.authorization_digest)
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/recoveries/branch", status_code=201)
+    def recover_branch(
+        preparation_id: str, body: RecoveryBranch, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.recover_new_branch(
+                preparation_id, branch=body.branch, source_sha=body.source_sha.lower()
+            )
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/preparations/{preparation_id}/recoveries/revert", status_code=201)
+    def recover_revert(
+        preparation_id: str, body: RecoveryRevert, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.preparations.recover_revert(
+                preparation_id, body.commit_sha.lower()
+            )
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     return app
+
+
+async def _read_body_limited(request: Request, limit: int) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > limit:
+                raise HTTPException(
+                    status_code=413, detail="Request body exceeds the supported limit"
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid content length") from exc
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail="Request body exceeds the supported limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _require_allowed_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    fetch_site = request.headers.get("sec-fetch-site")
+    if not origin_is_allowed(origin, fetch_site):
+        raise HTTPException(status_code=403, detail="Browser origin is not authorized")
+
+
+def _require_mutation(request: Request) -> None:
+    _require_allowed_origin(request)
+    token = getattr(request.app.state, "local_token", None)
+    candidate = request.headers.get("x-agent-studio-token")
+    if not isinstance(token, LocalApiToken) or not token.verify(candidate):
+        raise HTTPException(status_code=403, detail="Local API authorization is required")
+
+
+def _projects(request: Request) -> ProjectRegistry:
+    return request.app.state.projects
+
+
+def _plans(request: Request) -> ProjectPlanService:
+    return request.app.state.plans
 
 
 def _diagnostics(request: Request) -> CodexDiagnostics:

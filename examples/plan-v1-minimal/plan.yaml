@@ -1,0 +1,25 @@
+schema_version: "1.0"
+project:
+  name: Example Project
+implementation:
+  id: example-mvp
+  title: Example MVP
+  description: Minimal valid plan for local import validation.
+git:
+  base_branch: main
+  target_branch: feat/example-mvp
+  commit_per_milestone: false
+  auto_push: false
+  auto_merge: false
+defaults:
+  model: gpt-6-luna
+  reasoning:
+    orchestrator: {initial: low, max: medium}
+    implementer: {initial: low, max: medium}
+    validator: {initial: low, max: medium}
+  max_correction_cycles: 1
+milestones:
+  - id: EX.01
+    title: Example milestone
+    specification: milestones/EX.01.md
+    depends_on: []

@@ -2,7 +2,7 @@
 
 **Hito actual:** AS.02 — Proyectos, planificación y Git
 
-**Estado:** corrección de concurrencia de AS.01.1 implementada y validada; AS.01 aceptado como infraestructura supervisada. AS.02 autorizado e iniciado. La revisión externa de AS.02 sigue pendiente.
+**Estado:** corrección de concurrencia de AS.01.1 implementada en `c125694` y validada. AS.01 aceptado como infraestructura supervisada. AS.02 implementado y validado localmente; pendiente revisión externa. No avanzar a AS.03.
 
 **Rama:** `feat/agent-studio-mvp`
 
@@ -22,6 +22,16 @@
 ## Continuidad
 
 - Leer `AGENTS.md`, `README.md`, `docs/implementation/AS.01.1.md` y los documentos aprobados pertinentes antes del siguiente hito.
-- AS.03: roles/perfiles y contextos independientes. AS.04: presupuesto completo, persistencia y recuperación. AS.05: supervisor/motor solo tras resolver controles. AS.07: UI/streaming final. AS.08: continuidad/compactación e informes objetivos.
+- AS.03: roles/perfiles y contextos independientes, tras revisión externa. AS.04: presupuesto completo y controles. AS.05: supervisor, persistencia de ejecuciones y recuperación. AS.06: UI final. AS.07: streaming. AS.08: continuidad/compactación.
 - La fuente objetiva debe ser eventos, estados, respuestas de herramientas, Git y scripts. No gastar inferencia en documentación derivable. No declarar hitos completados por desaparición de una sesión.
-- AS.02 en curso; no modificar la planificación original ni avanzar a AS.03.
+- AS.02 espera revisión externa; no modificar la planificación original ni avanzar a AS.03.
+
+## AS.02
+
+- Persistencia local versionada en XDG para registro de proyectos, settings, snapshots y operaciones objetivas. Sin base de datos ni almacenamiento dentro de este checkout.
+- Importador v1 con esquema estricto, SafeLoader acotado, validación DAG/rutas/referencias/razonamiento, límites ZIP/carpeta y snapshots con hash. Los ejemplos mínimo/completo y el plan aprobado original validan sin migrar ni cambiar la planificación.
+- API mutadora con Origin de UI y token local CSRF. Propuesta, autorización y worktree son fases distintas; se comprueban de nuevo proyecto, plan/hash, SHA, rama, remoto y destino antes de crear.
+- Git consulta ramas y status sin fetch; worktree dedicado preserva el checkout habitual. Checkpoint y push son operaciones explícitas y por huella; divergencia bloquea. Recuperación crea rama o hace revert no destructivo con abort ante conflicto.
+- Pruebas automatizadas: 72 backend; `./scripts/check.sh` pasó (Ruff, typecheck, oxlint, build y diff check). Lecturas diagnósticas reales de transporte, autenticación ChatGPT, modelo y disponibilidad de cuotas pasaron en un proceso temporal de loopback, sin exponer valores ni iniciar inferencia.
+- Límites principales: no hay fetch autorizado, motor de ejecuciones, recuperación definitiva AS.05 ni UI final; el filtro de secretos es heurístico y no una garantía.
+- Ver evidencia, criterios y comandos en `docs/implementation/AS.02.md`; esquema/ejemplos/límites en `docs/implementation/PLAN_FORMAT_V1.md`.

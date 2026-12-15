@@ -73,3 +73,32 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - Cada plaza del semáforo pertenece a un token único de `turn/start`, transferido al registro del turno cuando se conoce su `turnId`. Solo ese token puede liberar la plaza; historiales, eventos terminales antiguos/duplicados y consultas sobre otros turnos no liberan plazas posteriores.
 - La cancelación local durante `turn/start` se trata como resultado ambiguo: conserva el token, reconcilia el estado con el contrato Codex y bloquea nuevos turnos si no puede identificar el resultado. Una cancelación no libera la plaza por sí sola.
 - La regresión simulada cubre historial/reconciliación con un turno histórico completado mientras otro sigue activo, evento terminal antiguo duplicado, interrupción del turno histórico y cancelación de coroutine durante inicio.
+
+## AS02-D12 — Estado local versionado sin base de datos
+
+- Proyectos, settings, operaciones y snapshots usan JSON/YAML/Markdown en XDG. `AtomicJsonStore` combina flock, lock de hilo, escritura atómica y validación estricta. Settings/token viven en XDG_CONFIG_HOME; proyectos, operaciones, snapshots y worktrees en XDG_DATA_HOME.
+- El snapshot se valida y hashea antes de almacenarse y se revalida antes de usarse. El log de operaciones es una fuente de hechos objetivos inicial, no el motor de ejecuciones definitivo de AS.05.
+
+## AS02-D13 — Importación v1 y autorización separada
+
+- El esquema JSON estricto vive en `schemas/plan-v1.schema.json` y se incluye en el paquete Python. Los límites de importación se detallan en `docs/implementation/PLAN_FORMAT_V1.md`.
+- Importar un plan no crea worktree ni ejecuta comandos. La preparación se divide en propuesta, confirmación del digest y creación. El digest liga plan/hash, proyecto, SHA, rama, remoto, worktree y política; se comprueban de nuevo las precondiciones al crear.
+- Las políticas efectivas de la aplicación prevalecen: push y merge no son automáticos, aunque el plan proponga `auto_push: true`.
+
+## AS02-D14 — Git determinista y publicación explícita
+
+- Git se ejecuta con argv, timeout, salida acotada, hooks desactivados y external diff/textconv desactivados. Las consultas de status/ref no hacen fetch ni red.
+- La propuesta puede leer el estado del remoto seleccionado; antes de push se vuelve a leer el destino real y se verifica que su tip sea conocido y ancestro del SHA local. Push es normal, sin force, y el SHA remoto se vuelve a consultar.
+- Si el remoto avanzó a un SHA desconocido localmente o divergente, la publicación se bloquea. AS.02 no añade fetch automático; refrescar refs debe ser una acción futura explícita.
+- Checkpoint y recovery operan únicamente sobre el worktree registrado; checkpoint limita paths, estado y SHA. Un revert conflictivo se aborta y no se resuelve automáticamente.
+
+## AS02-D15 — Protección de la API local y contenido sensible
+
+- Mutaciones requieren Host permitido, Origin de la UI local y token CSRF aleatorio de XDG_CONFIG_HOME. El token no reutiliza ni revela la autenticación Codex. CORS solo limita lectura de respuestas del navegador.
+- Checkpoint exige lista de archivos y digest de vista previa; bloquea paths sensibles conocidos, symlinks y patrones comunes de credenciales. Es un filtro preventivo, no una garantía de que todo secreto se detecte; se muestra status/diff para revisión.
+- Los comandos de `validation` se exponen como propuestas. Ningún endpoint de AS.02 los ejecuta. Los scripts de arranque enlazan a loopback.
+
+## AS02-D16 — Continuidad para hitos posteriores
+
+- AS.02 registra automáticamente identidades, plan/hash, tiempos, repo/worktree, ramas, SHAs, checkpoints, recovery y resultados de push. Evita documentación derivable de Git o scripts.
+- AS.03 implementa perfiles/roles y handoffs; AS.04 presupuesto y límites; AS.05 supervisor, persistencia definitiva y recuperación; AS.06 UI final. AS.07 streaming y AS.08 continuidad/contexto se mantienen posteriores. No se implementa autonomía ni motores locales.

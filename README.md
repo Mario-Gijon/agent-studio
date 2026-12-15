@@ -1,6 +1,6 @@
 # Agent Studio
 
-Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the local diagnostic UI and a backend adapter for supervised, independent Codex sessions. The browser does not start executions, and no autonomous orchestrator is implemented.
+Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. The browser does not start agent executions, and no autonomous orchestrator is implemented.
 
 ## Requirements
 
@@ -36,6 +36,12 @@ npm --prefix frontend run dev -- --host 127.0.0.1
 
 Open <http://127.0.0.1:5173>. `GET http://127.0.0.1:8000/health` reports backend health; `/api/v1/codex/status`, `/models`, and `/quotas` report live Codex state. If Codex is unavailable, the backend remains available and reports a disconnected state.
 
+## AS.02 project operations
+
+The local API can register and inspect projects, import a validated plan ZIP/folder, prepare an explicitly authorized worktree, review status/diff, create file-scoped checkpoints, perform a confirmed normal push, and recover in a new branch or by explicit revert. It never fetches during ordinary queries, executes plan commands, runs project hooks, or treats `auto_push` as authorization. Mutations require the local UI Origin and the token returned by `GET /api/v1/local-token`; the token is stored separately from Codex authentication.
+
+Settings and the local token use `XDG_CONFIG_HOME`; project and operation JSON, plan snapshots, and managed worktrees use `XDG_DATA_HOME`. No database or project content is stored inside this repository. Import limits, schema, examples, APIs, and current limitations are documented in [PLAN_FORMAT_V1.md](docs/implementation/PLAN_FORMAT_V1.md) and [AS.02.md](docs/implementation/AS.02.md).
+
 ## Checks
 
 ```bash
@@ -59,4 +65,4 @@ Automated protocol tests use a simulated App Server and do not consume inference
 - Current progress: `docs/implementation/STATUS.md`
 - Implementation decisions: `docs/implementation/DECISIONS_LOG.md`
 
-AS.01.1 remains within AS.01. Stop at this milestone and wait for external review. Do not start AS.02 before explicit authorization.
+AS.01 and AS.02 are implemented on `feat/agent-studio-mvp`; AS.02 awaits external review. Do not start AS.03 until explicitly authorized after that review.

@@ -1,0 +1,61 @@
+schema_version: "1.0"
+project:
+  name: Sample Workspace
+  repository: https://example.invalid/sample-workspace.git
+implementation:
+  id: sample-dashboard
+  title: Sample Dashboard
+  description: Representative plan showing the optional v1 fields.
+git:
+  base_branch: main
+  target_branch: feat/sample-dashboard
+  commit_per_milestone: true
+  auto_push: true
+  auto_merge: false
+defaults:
+  model: gpt-6-luna
+  reasoning:
+    orchestrator: {initial: medium, max: high}
+    implementer: {initial: medium, max: high}
+    validator: {initial: medium, max: high}
+  max_correction_cycles: 2
+milestones:
+  - id: DEMO.01
+    title: Establish the page shell
+    specification: milestones/DEMO.01.md
+    depends_on: []
+    reasoning:
+      orchestrator: {initial: low, max: medium}
+      implementer: {initial: low, max: medium}
+      validator: {initial: low, max: medium}
+    max_correction_cycles: 1
+    validation:
+      commands:
+        - id: unit-tests
+          cwd: .
+          command: python -m pytest
+          required: true
+          timeout_seconds: 180
+    evidence:
+      test_results: true
+      implementation_report: true
+      validation_report: true
+      git_diff: true
+      console_errors: true
+      screenshots:
+        enabled: true
+        viewports:
+          - {width: 1440, height: 900}
+          - {width: 390, height: 844}
+    references:
+      - path: references/flow.svg
+        purpose: Approved layout flow reference.
+  - id: DEMO.02
+    title: Document the sample
+    specification: milestones/DEMO.02.md
+    depends_on: [DEMO.01]
+    bootstrap_reasoning: low
+    validation:
+      commands: []
+    evidence:
+      test_results: true

@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/plan-v1.schema.json",
+  "title": "Agent Studio plan manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "project", "implementation", "git", "defaults", "milestones"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 160},
+        "repository": {"type": "string", "minLength": 1, "maxLength": 512}
+      }
+    },
+    "implementation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "maxLength": 4000}
+      }
+    },
+    "git": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_branch", "target_branch", "commit_per_milestone", "auto_push", "auto_merge"],
+      "properties": {
+        "base_branch": {"$ref": "#/$defs/branchSuggestion"},
+        "target_branch": {"$ref": "#/$defs/branchSuggestion"},
+        "commit_per_milestone": {"type": "boolean"},
+        "auto_push": {"type": "boolean"},
+        "auto_merge": {"const": false}
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "reasoning"],
+      "properties": {
+        "model": {"const": "gpt-6-luna"},
+        "reasoning": {"$ref": "#/$defs/reasoning"},
+        "max_correction_cycles": {"$ref": "#/$defs/correctionCycles"}
+      }
+    },
+    "milestones": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {"$ref": "#/$defs/milestone"}
+    }
+  },
+  "$defs": {
+    "branchSuggestion": {"type": "string", "minLength": 1, "maxLength": 255},
+    "effort": {"enum": ["low", "medium", "high", "xhigh"]},
+    "roleReasoning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initial", "max"],
+      "properties": {
+        "initial": {"$ref": "#/$defs/effort"},
+        "max": {"$ref": "#/$defs/effort"}
+      }
+    },
+    "reasoning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["orchestrator", "implementer", "validator"],
+      "properties": {
+        "orchestrator": {"$ref": "#/$defs/roleReasoning"},
+        "implementer": {"$ref": "#/$defs/roleReasoning"},
+        "validator": {"$ref": "#/$defs/roleReasoning"}
+      }
+    },
+    "correctionCycles": {"type": "integer", "minimum": 0, "maximum": 10},
+    "validationCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "cwd", "command", "required", "timeout_seconds"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "cwd": {"type": "string", "minLength": 1, "maxLength": 512},
+        "command": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "required": {"type": "boolean"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commands": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/validationCommand"}
+        }
+      }
+    },
+    "viewport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "height": {"type": "integer", "minimum": 1, "maximum": 10000}
+      }
+    },
+    "screenshots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "viewports": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"$ref": "#/$defs/viewport"}
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "test_results": {"type": "boolean"},
+        "implementation_report": {"type": "boolean"},
+        "validation_report": {"type": "boolean"},
+        "git_diff": {"type": "boolean"},
+        "console_errors": {"type": "boolean"},
+        "screenshots": {"$ref": "#/$defs/screenshots"}
+      }
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "purpose"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 512},
+        "purpose": {"type": "string", "minLength": 1, "maxLength": 160}
+      }
+    },
+    "milestone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "specification", "depends_on"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "specification": {"type": "string", "minLength": 1, "maxLength": 512},
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 128,
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+        },
+        "bootstrap_reasoning": {"$ref": "#/$defs/effort"},
+        "reasoning": {"$ref": "#/$defs/reasoning"},
+        "max_correction_cycles": {"$ref": "#/$defs/correctionCycles"},
+        "validation": {"$ref": "#/$defs/validation"},
+        "evidence": {"$ref": "#/$defs/evidence"},
+        "references": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/reference"}
+        }
+      }
+    }
+  }
+}
