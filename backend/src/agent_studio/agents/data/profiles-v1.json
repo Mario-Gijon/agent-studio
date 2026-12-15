@@ -3,7 +3,7 @@
   "model": "gpt-6-luna",
   "service_tier": "default",
   "max_selected_skills": 5,
-  "allow_full_access": false,
+  "allow_full_access": true,
   "roles": {
     "orchestrator": {
       "instructions": "roles/orchestrator.md",

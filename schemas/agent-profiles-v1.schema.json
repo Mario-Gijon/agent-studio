@@ -17,7 +17,7 @@
     "model": { "const": "gpt-6-luna" },
     "service_tier": { "const": "default" },
     "max_selected_skills": { "const": 5 },
-    "allow_full_access": { "const": false },
+    "allow_full_access": { "const": true },
     "roles": {
       "type": "object",
       "additionalProperties": false,

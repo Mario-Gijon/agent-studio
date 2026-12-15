@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 CODEX_MODEL = "gpt-6-luna"
 STANDARD_SERVICE_TIER = "default"
+MILESTONE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 ALLOWED_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 EFFORT_RANK = {"low": 0, "medium": 1, "high": 2, "xhigh": 3}
 EXPECTED_SKILLS = frozenset(
@@ -47,7 +49,7 @@ class AgentRole(StrEnum):
 
 @dataclass(frozen=True)
 class PermissionProfile:
-    """Session sandbox request; full access remains unavailable without proof."""
+    """Explicit session permission request; booleans are authorization assertions."""
 
     approval_policy: str = "never"
     sandbox: str = "workspace-write"
@@ -55,6 +57,7 @@ class PermissionProfile:
     additional_roots: tuple[str, ...] = ()
     explicit_full_access_authorization: bool = False
     explicit_network_authorization: bool = False
+    explicit_roots_authorization: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,7 +141,7 @@ def resolve_profile(
     manifest = _profile_manifest()
     role_policy = manifest["roles"][resolved_role.value]
     if not isinstance(milestone_id, str) or not re.fullmatch(
-        r"AS\.\d{2}(?:\.\d+)?", milestone_id
+        MILESTONE_ID_PATTERN, milestone_id
     ):
         raise AgentConfigurationError("Milestone id is invalid")
     if execution_id is not None and (
@@ -226,8 +229,17 @@ def resolve_profile(
         sandbox=role_policy["sandbox"],
     )
     _validate_permission(effective_permission)
-    sandbox_rank = {"read-only": 0, "workspace-write": 1}
-    if sandbox_rank.get(effective_permission.sandbox, 2) > sandbox_rank[role_policy["sandbox"]]:
+    sandbox_rank = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
+    if (
+        effective_permission.sandbox == "danger-full-access"
+        and not effective_permission.explicit_full_access_authorization
+    ):
+        raise AgentConfigurationError("Full access requires explicit authorization")
+    if (
+        effective_permission.sandbox != "danger-full-access"
+        and sandbox_rank.get(effective_permission.sandbox, 3)
+        > sandbox_rank[role_policy["sandbox"]]
+    ):
         raise AgentConfigurationError("Requested role permission widens its configured profile")
     return AgentProfile(
         role=resolved_role,
@@ -267,7 +279,16 @@ def profile_audit(profile: AgentProfile) -> dict[str, Any]:
         "requested_approval_policy": profile.permission.approval_policy,
         "requested_sandbox": profile.permission.sandbox,
         "requested_network_access": profile.permission.network_access,
+        "explicit_network_authorization": profile.permission.explicit_network_authorization,
         "requested_additional_roots": list(profile.permission.additional_roots),
+        "explicit_roots_authorization": profile.permission.explicit_roots_authorization,
+        "explicit_full_access_authorization": (
+            profile.permission.explicit_full_access_authorization
+        ),
+        "network_access_confirmation_available": (
+            profile.permission.sandbox != "danger-full-access"
+        ),
+        "workspace_scope_confirmed": profile.permission.sandbox != "danger-full-access",
     }
 
 
@@ -279,7 +300,7 @@ def validate_resolved_profile(profile: AgentProfile) -> None:
     role_policy = manifest["roles"][profile.role.value]
     if (
         not isinstance(profile.milestone_id, str)
-        or not re.fullmatch(r"AS\.\d{2}(?:\.\d+)?", profile.milestone_id)
+        or not re.fullmatch(MILESTONE_ID_PATTERN, profile.milestone_id)
         or not isinstance(profile.execution_id, str)
         or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", profile.execution_id
@@ -308,9 +329,18 @@ def validate_resolved_profile(profile: AgentProfile) -> None:
         raise AgentConfigurationError("Resolved profile reasoning policy is invalid")
     if not isinstance(profile.permission, PermissionProfile):
         raise AgentConfigurationError("Resolved profile permission is invalid")
-    _validate_permission(profile.permission)
-    sandbox_rank = {"read-only": 0, "workspace-write": 1}
-    if sandbox_rank.get(profile.permission.sandbox, 2) > sandbox_rank[role_policy["sandbox"]]:
+    validate_permission_profile(profile.permission)
+    sandbox_rank = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
+    if (
+        profile.permission.sandbox == "danger-full-access"
+        and not profile.permission.explicit_full_access_authorization
+    ):
+        raise AgentConfigurationError("Resolved full-access profile lacks explicit authorization")
+    if (
+        profile.permission.sandbox != "danger-full-access"
+        and sandbox_rank.get(profile.permission.sandbox, 3)
+        > sandbox_rank[role_policy["sandbox"]]
+    ):
         raise AgentConfigurationError("Resolved profile widens the role permission")
     if (
         not isinstance(profile.skill_ids, tuple)
@@ -347,25 +377,54 @@ def _role(role: AgentRole | str) -> AgentRole:
 def _validate_permission(permission: PermissionProfile) -> None:
     if permission.approval_policy != "never":
         raise AgentConfigurationError("Managed role sessions require approvalPolicy=never")
+    if not isinstance(permission.network_access, bool):
+        raise AgentConfigurationError("Network permission must be an explicit boolean")
+    if (
+        not isinstance(permission.additional_roots, tuple)
+        or len(permission.additional_roots) > 4
+        or any(not isinstance(root, str) for root in permission.additional_roots)
+    ):
+        raise AgentConfigurationError("Additional writable roots exceed the supported limit")
+    if len(set(permission.additional_roots)) != len(permission.additional_roots):
+        raise AgentConfigurationError("Additional writable roots must be unique")
+    for root in permission.additional_roots:
+        try:
+            candidate = Path(root)
+            canonical = str(candidate.resolve(strict=True))
+        except (OSError, RuntimeError, TypeError) as exc:
+            raise AgentConfigurationError("Additional writable root is unavailable") from exc
+        if not candidate.is_dir() or canonical != root:
+            raise AgentConfigurationError("Additional writable roots must be canonical directories")
+    if permission.additional_roots and not permission.explicit_roots_authorization:
+        raise AgentConfigurationError("Additional writable roots require explicit authorization")
+    if permission.network_access and not permission.explicit_network_authorization:
+        raise AgentConfigurationError("Network access requires explicit authorization")
     if permission.sandbox == "workspace-write":
-        if permission.network_access or permission.additional_roots:
-            raise AgentConfigurationError(
-                "Workspace-write profile cannot add network access or unapproved roots"
-            )
         return
     if permission.sandbox == "read-only":
-        if permission.network_access or permission.additional_roots:
-            raise AgentConfigurationError("Read-only profile cannot widen its permissions")
+        if permission.network_access:
+            raise AgentConfigurationError(
+                "Codex 0.175.0 cannot configure read-only network access per thread"
+            )
+        if permission.additional_roots:
+            raise AgentConfigurationError("Read-only profile cannot add writable roots")
         return
     if permission.sandbox == "danger-full-access":
         if not permission.explicit_full_access_authorization:
             raise AgentConfigurationError("Full access requires explicit authorization")
-        if permission.network_access and not permission.explicit_network_authorization:
-            raise AgentConfigurationError("Network access requires explicit authorization")
-        raise AgentConfigurationError(
-            "Full-access profile is unavailable until protocol permissions can be verified"
-        )
+        if permission.network_access or permission.additional_roots:
+            raise AgentConfigurationError(
+                "Full access does not expose separately verifiable network/root overrides"
+            )
+        return
     raise AgentConfigurationError("Unsupported sandbox profile")
+
+
+def validate_permission_profile(permission: PermissionProfile) -> None:
+    """Validate a permission request before sending it to the local App Server."""
+    if not isinstance(permission, PermissionProfile):
+        raise AgentConfigurationError("Permission profile is invalid")
+    _validate_permission(permission)
 
 
 def _role_instructions(role: AgentRole) -> str:
@@ -391,7 +450,7 @@ def _profile_manifest() -> dict[str, Any]:
         or manifest.get("model") != CODEX_MODEL
         or manifest.get("service_tier") != STANDARD_SERVICE_TIER
         or manifest.get("max_selected_skills") != MAX_SELECTED_SKILLS
-        or manifest.get("allow_full_access") is not False
+        or manifest.get("allow_full_access") is not True
         or not isinstance(manifest.get("roles"), dict)
     ):
         raise AgentConfigurationError("Versioned role profile manifest violates MVP policy")

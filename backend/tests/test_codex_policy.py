@@ -7,17 +7,22 @@ from typing import Any
 
 import pytest
 
-from agent_studio.agents.configuration import resolve_profile, select_skill_ids
+from agent_studio.agents.configuration import (
+    PermissionProfile,
+    resolve_profile,
+    select_skill_ids,
+)
 from agent_studio.codex.app_server import (
     CODEX_MODEL,
     STANDARD_SERVICE_TIER,
     CodexAppServer,
+    CodexUnavailableError,
     SessionOwnershipError,
     SessionPolicyError,
     TurnStartAmbiguousError,
 )
 from agent_studio.codex.events import EventStreamInvalidatedError
-from agent_studio.codex.rpc import JsonRpcNotification, JsonRpcTimeoutError
+from agent_studio.codex.rpc import JsonRpcError, JsonRpcNotification, JsonRpcTimeoutError
 
 
 class RecordingAppServer(CodexAppServer):
@@ -41,6 +46,9 @@ class RecordingAppServer(CodexAppServer):
         self.extra_workspace_root = False
         self.extra_writable_root = False
         self.unexpected_readonly_writable_root = False
+        self.invalid_network_policy = False
+        self.reject_next_start = False
+        self.fail_reconcile_read = False
         self.ambiguous_start = False
         self.block_start_response = False
         self.start_request_received = asyncio.Event()
@@ -131,7 +139,32 @@ class RecordingAppServer(CodexAppServer):
             sandbox_type = {
                 "read-only": "readOnly",
                 "workspace-write": "workspaceWrite",
+                "danger-full-access": "dangerFullAccess",
             }[params["sandbox"]]
+            requested_roots = params["config"].get("sandbox_workspace_write", {}).get(
+                "writable_roots", [cwd]
+            )
+            sandbox_policy = {
+                "type": sandbox_type,
+                "writableRoots": (
+                    requested_roots + (["/unauthorized"] if self.extra_writable_root else [])
+                    if sandbox_type == "workspaceWrite"
+                    else ["/unauthorized"]
+                    if sandbox_type == "readOnly" and self.unexpected_readonly_writable_root
+                    else []
+                ),
+                "networkAccess": (
+                    not params["config"].get("sandbox_workspace_write", {}).get(
+                        "network_access", False
+                    )
+                    if self.invalid_network_policy
+                    else params["config"].get("sandbox_workspace_write", {}).get(
+                        "network_access", False
+                    )
+                ),
+            }
+            if sandbox_type == "dangerFullAccess":
+                sandbox_policy = {"type": sandbox_type}
             return {
                 "thread": record,
                 "model": CODEX_MODEL,
@@ -144,19 +177,11 @@ class RecordingAppServer(CodexAppServer):
                 ),
                 "serviceTier": STANDARD_SERVICE_TIER,
                 "approvalPolicy": approval,
-                "sandbox": {
-                    "type": sandbox_type,
-                    "writableRoots": (
-                        [cwd] + (["/unauthorized"] if self.extra_writable_root else [])
-                        if sandbox_type == "workspaceWrite"
-                        else ["/unauthorized"]
-                        if self.unexpected_readonly_writable_root
-                        else []
-                    ),
-                    "networkAccess": False,
-                },
+                "sandbox": sandbox_policy,
             }
         if method == "thread/read":
+            if self.fail_reconcile_read and self.start_request_received.is_set():
+                raise CodexUnavailableError("simulated reconciliation outage")
             record = self.threads[params["threadId"]]
             if "includeTurns" not in params:
                 record["status"] = {
@@ -172,21 +197,34 @@ class RecordingAppServer(CodexAppServer):
             sandbox_type = {
                 "read-only": "readOnly",
                 "workspace-write": "workspaceWrite",
+                "danger-full-access": "dangerFullAccess",
             }[params["sandbox"]]
+            runtime_roots = params["runtimeWorkspaceRoots"]
+            requested_roots = params["config"].get("sandbox_workspace_write", {}).get(
+                "writable_roots", runtime_roots
+            )
+            sandbox_policy = {
+                "type": sandbox_type,
+                "writableRoots": requested_roots if sandbox_type == "workspaceWrite" else [],
+                "networkAccess": params["config"].get("sandbox_workspace_write", {}).get(
+                    "network_access", False
+                ),
+            }
+            if sandbox_type == "dangerFullAccess":
+                sandbox_policy = {"type": sandbox_type}
             return {
                 "thread": thread,
                 "model": CODEX_MODEL,
                 "cwd": thread["cwd"],
-                "runtimeWorkspaceRoots": [thread["cwd"]],
+                "runtimeWorkspaceRoots": runtime_roots,
                 "serviceTier": STANDARD_SERVICE_TIER,
                 "approvalPolicy": params["approvalPolicy"],
-                "sandbox": {
-                    "type": sandbox_type,
-                    "writableRoots": [thread["cwd"]] if sandbox_type == "workspaceWrite" else [],
-                    "networkAccess": False,
-                },
+                "sandbox": sandbox_policy,
             }
         if method == "turn/start":
+            if self.reject_next_start:
+                self.reject_next_start = False
+                raise JsonRpcError(-32000, "simulated explicit server rejection")
             thread = self.threads[params["threadId"]]
             turn_id = f"turn-{len(thread['turns']) + 1}"
             turn = {"id": turn_id, "status": "inProgress"}
@@ -538,11 +576,18 @@ async def test_session_event_overflow_invalidates_and_reconciles(tmp_path: Path)
     assert late_subscription._stream.continuity_valid
 
 
-def _agent_profile(role: str = "implementer", execution_id: str | None = "test-execution"):
+def _agent_profile(
+    role: str = "implementer",
+    execution_id: str | None = "test-execution",
+    *,
+    permission: PermissionProfile | None = None,
+    initial_effort: str = "high",
+    max_effort: str = "xhigh",
+):
     plan = {
         "defaults": {
             "model": "gpt-6-luna",
-            "reasoning": {role: {"initial": "high", "max": "xhigh"}},
+            "reasoning": {role: {"initial": initial_effort, "max": max_effort}},
         },
         "milestones": [{"id": "AS.02", "reasoning": {}}],
     }
@@ -551,8 +596,11 @@ def _agent_profile(role: str = "implementer", execution_id: str | None = "test-e
         "AS.02",
         plan,
         supported_reasoning_efforts={"low", "medium", "high", "xhigh"},
-        skill_ids=select_skill_ids(role, ("backend",)),
+        skill_ids=select_skill_ids(
+            role, ("milestone",) if role == "orchestrator" else ("backend",)
+        ),
         execution_id=execution_id,
+        permission=permission,
     )
 
 
@@ -579,6 +627,14 @@ async def test_profiled_role_session_requests_native_tool_disable_and_explicit_p
     }
     assert "backend-development" in params["developerInstructions"]
     assert "task-delegation" not in params["developerInstructions"]
+    status = await server.session_status(session.thread_id)
+    assert status["sandbox_requested"] == "workspace-write"
+    assert status["approval_policy_requested"] == "never"
+    assert status["network_access_requested"] is False
+    assert status["network_access_confirmed"] is True
+    assert status["network_access_effective"] is False
+    assert status["additional_roots_confirmed"] is True
+    assert status["additional_roots_effective"] == []
     await server.resume_session(session.thread_id)
     resume = next(params for method, params in server.calls if method == "thread/resume")
     assert resume["config"]["features"]["multi_agent_v2"]["disable_native_tools"] is True
@@ -586,6 +642,100 @@ async def test_profiled_role_session_requests_native_tool_disable_and_explicit_p
     assert session.native_delegation_config_requested
     assert session.hooks_inventory_checked
     assert session.hooks_policy_confirmed
+
+
+@pytest.mark.asyncio
+async def test_explicit_workspace_network_and_root_permissions_are_requested_and_confirmed(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    extra_root = tmp_path / "authorized-docs"
+    workspace.mkdir()
+    extra_root.mkdir()
+    permission = PermissionProfile(
+        sandbox="workspace-write",
+        network_access=True,
+        additional_roots=(str(extra_root.resolve()),),
+        explicit_network_authorization=True,
+        explicit_roots_authorization=True,
+    )
+    server = RecordingAppServer()
+    session = await server.create_agent_session(
+        workspace,
+        _agent_profile(permission=permission),
+        task_id="explicit-network-root",
+    )
+    request = next(params for method, params in server.calls if method == "thread/start")
+    assert request["runtimeWorkspaceRoots"] == [str(workspace), str(extra_root.resolve())]
+    assert request["config"]["sandbox_workspace_write"] == {
+        "network_access": True,
+        # Codex's sandbox_workspace_write roots are additional roots; the
+        # workspace itself remains the CWD/runtime root.
+        "writable_roots": [str(extra_root.resolve())],
+    }
+    status = await server.session_status(session.thread_id)
+    assert status["execution_policy_confirmed"]
+    assert status["workspace_scope_confirmed"]
+    assert status["network_access_requested"]
+    assert status["network_access_confirmed"]
+    assert status["network_access_effective"] is True
+    assert status["additional_roots_confirmed"]
+    assert status["additional_roots_effective"] == [str(extra_root.resolve())]
+    await server.resume_session(session.thread_id)
+    resumed = next(params for method, params in server.calls if method == "thread/resume")
+    assert resumed["runtimeWorkspaceRoots"] == [str(workspace), str(extra_root.resolve())]
+    assert resumed["config"]["sandbox_workspace_write"]["network_access"] is True
+
+    mismatch = RecordingAppServer()
+    mismatch.invalid_network_policy = True
+    with pytest.raises(SessionPolicyError, match="policy is unconfirmed"):
+        await mismatch.create_agent_session(
+            workspace,
+            _agent_profile(permission=permission),
+            task_id="network-mismatch",
+        )
+
+
+def test_readonly_network_and_unconfirmed_roots_are_not_available(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    with pytest.raises(ValueError, match="cannot configure read-only network"):
+        _agent_profile(
+            role="orchestrator",
+            permission=PermissionProfile(
+                sandbox="read-only",
+                network_access=True,
+                explicit_network_authorization=True,
+            ),
+        )
+    with pytest.raises(ValueError, match="require explicit authorization"):
+        _agent_profile(
+            permission=PermissionProfile(
+                sandbox="workspace-write",
+                additional_roots=(str(root.resolve()),),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_explicit_full_access_is_reported_without_claiming_workspace_isolation(
+    tmp_path: Path,
+) -> None:
+    permission = PermissionProfile(
+        sandbox="danger-full-access",
+        explicit_full_access_authorization=True,
+    )
+    server = RecordingAppServer()
+    session = await server.create_agent_session(
+        tmp_path, _agent_profile(permission=permission), task_id="full-access-explicit"
+    )
+    status = await server.session_status(session.thread_id)
+    assert status["execution_policy_confirmed"]
+    assert status["full_access_mode_confirmed"]
+    assert not status["workspace_scope_confirmed"]
+    assert not status["network_access_confirmed"]
+    assert status["network_access_effective"] is None
+    assert status["additional_roots_effective"] is None
 
 
 @pytest.mark.asyncio
@@ -768,7 +918,7 @@ async def test_observed_hook_execution_is_sticky_and_blocks_future_turns(
     assert session.hooks_policy_violation
     await server.reconcile_session(session.thread_id)
     assert session.hooks_policy_violation
-    with pytest.raises(SessionPolicyError, match="hook inventory"):
+    with pytest.raises(SessionPolicyError, match="inventory"):
         await server.start_turn(session.thread_id, "blocked after hook event", effort="high")
     assert not any(method == "turn/start" for method, _ in server.calls)
 
@@ -793,13 +943,16 @@ async def test_profile_effort_caps_and_single_justified_escalation(tmp_path: Pat
     )
     assert escalated["effective_effort_confirmed"] is False
     assert escalated["requested_effort"] == "xhigh"
-    with pytest.raises(SessionPolicyError, match="already used"):
-        await server.start_turn(
-            session.thread_id,
-            "another escalation",
-            effort="xhigh",
-            escalation_reason="A second reason does not permit another increase.",
-        )
+    assert session.current_effort == "xhigh"
+    assert session.escalation_state == "used"
+    await _complete_turn(server, session, escalated["turn_id"])
+    continued = await server.start_turn(
+        session.thread_id,
+        "continue at the already authorized escalated effort",
+        effort="xhigh",
+    )
+    assert continued["requested_effort"] == "xhigh"
+    await _complete_turn(server, session, continued["turn_id"])
     renewed = await server.create_agent_session(
         tmp_path, _agent_profile(), task_id="effort-renewed"
     )
@@ -822,6 +975,172 @@ async def test_profile_effort_caps_and_single_justified_escalation(tmp_path: Pat
         escalation_reason="The new execution has a separate authorization scope.",
     )
     assert allowed["requested_effort"] == "xhigh"
+
+
+@pytest.mark.asyncio
+async def test_escalation_is_reserved_atomically_across_sessions(tmp_path: Path) -> None:
+    class BarrierServer(RecordingAppServer):
+        def __init__(self) -> None:
+            super().__init__(max_concurrent_turns=2)
+            self.read_count = 0
+            self.both_reading = asyncio.Event()
+
+        async def _request(self, method: str, params: Any = None, *, timeout=None) -> Any:
+            if method == "thread/read" and params.get("includeTurns") is True:
+                self.read_count += 1
+                if self.read_count == 2:
+                    self.both_reading.set()
+                await self.both_reading.wait()
+            return await super()._request(method, params, timeout=timeout)
+
+    server = BarrierServer()
+    workspace_a = tmp_path / "a"
+    workspace_b = tmp_path / "b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    profile = _agent_profile(initial_effort="low", max_effort="xhigh")
+    a = await server.create_agent_session(workspace_a, profile, task_id="parallel-a")
+    b = await server.create_agent_session(workspace_b, profile, task_id="parallel-b")
+    outcomes = await asyncio.gather(
+        server.start_turn(
+            a.thread_id,
+            "one authorized escalation",
+            effort="medium",
+            escalation_reason="The requested code path needs extra analysis.",
+        ),
+        server.start_turn(
+            b.thread_id,
+            "competing escalation",
+            effort="medium",
+            escalation_reason="The competing request also needs extra analysis.",
+        ),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(item, dict) for item in outcomes) == 1
+    assert sum(isinstance(item, SessionPolicyError) for item in outcomes) == 1
+    assert len([1 for method, _ in server.calls if method == "turn/start"]) == 1
+    assert next(iter(server._milestone_escalations.values())).state == "used"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_escalation_reservation_survives_local_cancellation(
+    tmp_path: Path,
+) -> None:
+    server = RecordingAppServer()
+    session = await server.create_agent_session(
+        tmp_path, _agent_profile(), task_id="cancel-escalation"
+    )
+    server.block_start_response = True
+    server.fail_reconcile_read = True
+    start = asyncio.create_task(
+        server.start_turn(
+            session.thread_id,
+            "start a turn then lose the local response",
+            effort="xhigh",
+            escalation_reason="The requested change needs deeper error analysis.",
+        )
+    )
+    await asyncio.wait_for(server.start_request_received.wait(), timeout=1)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert session.start_uncertain
+    assert session.turn_slot_token is not None
+    assert session.escalation_state == "ambiguous"
+    renewed = await server.create_agent_session(
+        tmp_path, _agent_profile(), task_id="cancel-escalation-new-session"
+    )
+    with pytest.raises(SessionPolicyError, match="already used or reserved"):
+        await server.start_turn(
+            renewed.thread_id,
+            "do not duplicate the ambiguous escalation",
+            effort="xhigh",
+            escalation_reason="The same escalation remains unresolved.",
+        )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_start_rejection_releases_escalation_reservation(tmp_path: Path) -> None:
+    server = RecordingAppServer()
+    session = await server.create_agent_session(
+        tmp_path, _agent_profile(), task_id="rejected-escalation"
+    )
+    server.reject_next_start = True
+    with pytest.raises(JsonRpcError):
+        await server.start_turn(
+            session.thread_id,
+            "one rejected escalation request",
+            effort="xhigh",
+            escalation_reason="A useful adjustment requires deeper analysis.",
+        )
+    assert session.escalation_state == "rejected_confirmed"
+    assert not session.escalation_attempted
+    assert not server._milestone_escalations
+    retry = await server.start_turn(
+        session.thread_id,
+        "retry after explicit server rejection",
+        effort="xhigh",
+        escalation_reason="The server confirmed the earlier rejection.",
+    )
+    assert retry["requested_effort"] == "xhigh"
+
+
+@pytest.mark.asyncio
+async def test_policy_violation_while_waiting_blocks_turn_and_active_violation_signals_stop(
+    tmp_path: Path,
+) -> None:
+    server = RecordingAppServer(max_concurrent_turns=1)
+    generic_workspace = tmp_path / "generic"
+    generic_workspace.mkdir()
+    generic = await server.create_session(generic_workspace)
+    role_workspace = tmp_path / "role"
+    role_workspace.mkdir()
+    role = await server.create_agent_session(
+        role_workspace, _agent_profile(), task_id="waiting-role"
+    )
+    generic_turn = await server.start_turn(generic.thread_id, "occupy slot", effort="low")
+    waiting = asyncio.create_task(
+        server.start_turn(role.thread_id, "should be denied", effort="high")
+    )
+    await asyncio.sleep(0.01)
+    await server._route_session_event(
+        role,
+        JsonRpcNotification(
+            "hook/started",
+            {"threadId": role.thread_id, "run": {"eventName": "preToolUse"}},
+        ),
+    )
+    await _complete_turn(server, generic, generic_turn["turn_id"])
+    with pytest.raises(SessionPolicyError, match="sticky"):
+        await waiting
+    assert not any(
+        params["threadId"] == role.thread_id
+        for method, params in server.calls
+        if method == "turn/start"
+    )
+
+    active = await server.start_turn(generic.thread_id, "another slot owner", effort="low")
+    await _complete_turn(server, generic, active["turn_id"])
+    # A role violation during its own accepted turn requests a future stop signal;
+    # this milestone records it but does not implement the AS.04/AS.05 supervisor.
+    role2_workspace = tmp_path / "role2"
+    role2_workspace.mkdir()
+    role2 = await server.create_agent_session(
+        role2_workspace, _agent_profile(), task_id="active-role"
+    )
+    role2_turn = await server.start_turn(role2.thread_id, "active work", effort="high")
+    await server._route_session_event(
+        role2,
+        JsonRpcNotification(
+            "hook/completed",
+            {"threadId": role2.thread_id, "run": {"eventName": "stop"}},
+        ),
+    )
+    assert role2.policy_violation_during_turn
+    assert role2.stop_required
+    assert not role2.policy_violation_before_start
+    # Keep the second real-time operation terminal for deterministic cleanup.
+    await _complete_turn(server, role2, role2_turn["turn_id"])
 
 
 @pytest.mark.asyncio

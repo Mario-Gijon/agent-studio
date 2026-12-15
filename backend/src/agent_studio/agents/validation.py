@@ -18,7 +18,7 @@ class ValidatorScopeError(RuntimeError):
 class WorktreeSnapshot:
     head_sha: str
     tree_sha: str
-    entries: dict[str, tuple[str, str]]
+    entries: dict[str, tuple[str, str, str]]
     changed_paths: frozenset[str]
 
 
@@ -42,7 +42,9 @@ def snapshot_worktree(git: GitService, workspace: Path) -> WorktreeSnapshot:
     return WorktreeSnapshot(
         head_sha=head,
         tree_sha=tree,
-        entries={path: entries[path] for path in paths if path in entries},
+        # A complete tree is required to distinguish an unchanged HEAD file from
+        # an absent path, including a file an authorized role deletes/restores.
+        entries=entries,
         changed_paths=paths,
     )
 
@@ -76,7 +78,7 @@ def compare_role_scope(
         raise ValidatorScopeError("Agent changed the reviewed branch HEAD")
     changed = {
         path
-        for path in before.changed_paths | after.changed_paths
+        for path in before.entries.keys() | after.entries.keys()
         if before.entries.get(path) != after.entries.get(path)
     }
     if any(not _valid_evidence_path(path) for path in authorized_paths):
@@ -102,7 +104,9 @@ def compare_role_scope(
     }
 
 
-def _tree_entries(git: GitService, root: Path, tree_sha: str) -> dict[str, tuple[str, str]]:
+def _tree_entries(
+    git: GitService, root: Path, tree_sha: str
+) -> dict[str, tuple[str, str, str]]:
     output = git.runner.run(
         root,
         "ls-tree",
@@ -112,7 +116,7 @@ def _tree_entries(git: GitService, root: Path, tree_sha: str) -> dict[str, tuple
         tree_sha,
         max_stdout_bytes=32 * 1024 * 1024,
     ).stdout
-    entries: dict[str, tuple[str, str]] = {}
+    entries: dict[str, tuple[str, str, str]] = {}
     for record in output.split(b"\0"):
         if not record:
             continue
@@ -130,7 +134,7 @@ def _tree_entries(git: GitService, root: Path, tree_sha: str) -> dict[str, tuple
             raise ValidatorScopeError("Snapshot contains a symlink or non-regular file")
         if not re.fullmatch(r"[0-9a-f]{40,64}", object_id):
             raise GitOperationError("Git returned an invalid object id")
-        entries[path] = (mode, object_id)
+        entries[path] = (mode, object_type, object_id)
     return entries
 
 
@@ -138,4 +142,10 @@ def _valid_evidence_path(path: str) -> bool:
     if not path or path.startswith("/") or "\\" in path or "\x00" in path:
         return False
     parts = Path(path).parts
-    return ".." not in parts and "." not in parts and bool(parts)
+    return (
+        ".." not in parts
+        and "." not in parts
+        and ".git" not in parts
+        and ".gitmodules" not in parts
+        and bool(parts)
+    )

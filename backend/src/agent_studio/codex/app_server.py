@@ -17,7 +17,9 @@ from agent_studio.agents.configuration import (
     EFFORT_RANK,
     AgentConfigurationError,
     AgentProfile,
+    PermissionProfile,
     profile_audit,
+    validate_permission_profile,
     validate_resolved_profile,
 )
 from agent_studio.codex.events import BoundedEventStream
@@ -76,6 +78,13 @@ class ManagedTurn:
 
 
 @dataclass
+class EscalationReservation:
+    state: str
+    thread_id: str
+    effort: str
+
+
+@dataclass
 class ManagedSession:
     session_id: str
     thread_id: str
@@ -90,6 +99,8 @@ class ManagedSession:
     model_fallback_disable_requested: bool
     policy_confirmed: bool
     agent_profile: AgentProfile | None = None
+    permission_requested: PermissionProfile | None = None
+    workspace_scope_confirmed: bool = False
     native_delegation_config_requested: bool = True
     native_delegation_violation: bool = False
     hooks_inventory_checked: bool = False
@@ -97,6 +108,12 @@ class ManagedSession:
     hooks_policy_violation: bool = False
     configured_hook_count: int = 0
     escalation_attempted: bool = False
+    escalation_state: str = "unused"
+    current_effort: str | None = None
+    policy_violation_before_start: bool = False
+    policy_violation_during_turn: bool = False
+    stop_required: bool = False
+    stop_required_reason: str | None = None
     turns: dict[str, ManagedTurn] = field(default_factory=dict)
     active_turn_id: str | None = None
     start_uncertain: bool = False
@@ -180,7 +197,10 @@ class CodexAppServer:
         self._unmatched_events: deque[JsonRpcNotification] = deque()
         self._sessions: dict[str, ManagedSession] = {}
         self._sessions_by_local_id: dict[str, ManagedSession] = {}
-        self._milestone_escalations: set[tuple[str, str, str]] = set()
+        self._milestone_escalations: dict[
+            tuple[str, str, str], EscalationReservation
+        ] = {}
+        self._escalation_lock = asyncio.Lock()
         self._event_lock = asyncio.Lock()
         self._closing = False
 
@@ -336,6 +356,7 @@ class CodexAppServer:
         sandbox: str = "workspace-write",
         agent_profile: AgentProfile | None = None,
         task_id: str | None = None,
+        permission: PermissionProfile | None = None,
     ) -> ManagedSession:
         if agent_profile is not None:
             try:
@@ -347,7 +368,6 @@ class CodexAppServer:
             r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", task_id
         ):
             raise SessionPolicyError("task identity is invalid")
-        _validate_thread_policy(approval_policy, sandbox)
         if not role or len(role) > 40:
             raise ValueError("role must be a short non-empty label")
         if agent_profile is not None:
@@ -356,6 +376,9 @@ class CodexAppServer:
             role = agent_profile.role.value
             approval_policy = agent_profile.permission.approval_policy
             sandbox = agent_profile.permission.sandbox
+            if permission is not None and permission != agent_profile.permission:
+                raise SessionPolicyError("permission override differs from the resolved profile")
+            permission = agent_profile.permission
             if (
                 agent_profile.model != CODEX_MODEL
                 or agent_profile.service_tier != STANDARD_SERVICE_TIER
@@ -376,6 +399,22 @@ class CodexAppServer:
             configured_hook_count = await self._assert_no_enabled_hooks(workdir)
         else:
             configured_hook_count = 0
+        if permission is None:
+            permission = PermissionProfile(
+                approval_policy=approval_policy,
+                sandbox=sandbox,
+            )
+        try:
+            validate_permission_profile(permission)
+        except AgentConfigurationError as exc:
+            raise SessionPolicyError("session permission request is not authorized") from exc
+        if permission.approval_policy != approval_policy or permission.sandbox != sandbox:
+            raise SessionPolicyError("session permission differs from the requested policy")
+        _validate_thread_policy(approval_policy, sandbox)
+        additional_roots = [str(_absolute_directory(root)) for root in permission.additional_roots]
+        if str(workdir) in additional_roots:
+            raise SessionPolicyError("additional writable root duplicates the workspace")
+        runtime_roots = [str(workdir), *additional_roots]
         config = {
             "agents": {"enabled": False},
             "features": {
@@ -385,9 +424,14 @@ class CodexAppServer:
                 }
             },
         }
+        if sandbox == "workspace-write":
+            config["sandbox_workspace_write"] = {
+                "network_access": permission.network_access,
+                "writable_roots": additional_roots,
+            }
         params: dict[str, Any] = {
             "cwd": str(workdir),
-            "runtimeWorkspaceRoots": [str(workdir)],
+            "runtimeWorkspaceRoots": runtime_roots,
             "model": CODEX_MODEL,
             "allowProviderModelFallback": False,
             "serviceTier": STANDARD_SERVICE_TIER,
@@ -417,6 +461,8 @@ class CodexAppServer:
                 workspace=workdir,
                 approval_policy=approval_policy,
                 sandbox=sandbox,
+                network_access=permission.network_access,
+                additional_roots=tuple(additional_roots),
             )
         except SessionPolicyError as exc:
             confirmed = False
@@ -435,9 +481,14 @@ class CodexAppServer:
             model_fallback_disable_requested=True,
             policy_confirmed=confirmed,
             agent_profile=agent_profile,
+            permission_requested=permission,
+            workspace_scope_confirmed=confirmed and sandbox != "danger-full-access",
             hooks_inventory_checked=agent_profile is not None,
             hooks_policy_confirmed=agent_profile is not None,
             configured_hook_count=configured_hook_count,
+            current_effort=(
+                agent_profile.initial_effort if agent_profile is not None else None
+            ),
         )
         async with self._event_lock:
             self._sessions[thread_id] = session
@@ -490,23 +541,34 @@ class CodexAppServer:
             raise TurnStartAmbiguousError("reconcile the pending turn before resuming this session")
         if session.agent_profile is not None:
             await self._refresh_session_hook_policy(session)
+        permission = session.permission_requested or PermissionProfile(
+            approval_policy=session.approval_policy,
+            sandbox=session.sandbox,
+        )
+        runtime_roots = [str(session.workspace), *permission.additional_roots]
+        config: dict[str, Any] = {
+            "agents": {"enabled": False},
+            "features": {
+                "multi_agent_v2": {
+                    "enabled": False,
+                    "disable_native_tools": True,
+                }
+            },
+        }
+        if session.sandbox == "workspace-write":
+            config["sandbox_workspace_write"] = {
+                "network_access": permission.network_access,
+                "writable_roots": list(permission.additional_roots),
+            }
         params: dict[str, Any] = {
             "threadId": session.thread_id,
             "cwd": str(session.workspace),
-            "runtimeWorkspaceRoots": [str(session.workspace)],
+            "runtimeWorkspaceRoots": runtime_roots,
             "model": CODEX_MODEL,
             "serviceTier": STANDARD_SERVICE_TIER,
             "approvalPolicy": session.approval_policy,
             "sandbox": session.sandbox,
-            "config": {
-                "agents": {"enabled": False},
-                "features": {
-                    "multi_agent_v2": {
-                        "enabled": False,
-                        "disable_native_tools": True,
-                    }
-                },
-            },
+            "config": config,
         }
         if session.agent_profile is not None:
             params["developerInstructions"] = session.agent_profile.developer_instructions
@@ -517,6 +579,8 @@ class CodexAppServer:
             workspace=session.workspace,
             approval_policy=session.approval_policy,
             sandbox=session.sandbox,
+            network_access=permission.network_access,
+            additional_roots=permission.additional_roots,
         )
         session.policy_confirmed = confirmed
         session.process_delegation_disable_flags_requested = self._delegation_disabled_in_command()
@@ -540,6 +604,218 @@ class CodexAppServer:
         escalation_reason: str | None = None,
     ) -> dict[str, Any]:
         session = self._owned_session(thread_id)
+        self._assert_session_start_policy(session)
+        if effort not in ALLOWED_EFFORTS:
+            raise ValueError(f"unsupported reasoning effort: {effort}")
+        escalation_key: tuple[str, str, str] | None = None
+        is_escalation = False
+        if session.agent_profile is not None:
+            profile = session.agent_profile
+            if effort not in profile.allowed_efforts:
+                raise SessionPolicyError("requested effort exceeds this role and milestone profile")
+            current_effort = session.current_effort or profile.initial_effort
+            if EFFORT_RANK[effort] < EFFORT_RANK[profile.initial_effort]:
+                raise SessionPolicyError("reasoning downgrade is not permitted by this profile")
+            is_escalation = EFFORT_RANK[effort] > EFFORT_RANK[current_effort]
+            if is_escalation:
+                if (
+                    not isinstance(escalation_reason, str)
+                    or len(escalation_reason) > 500
+                    or len(escalation_reason.strip()) < 12
+                ):
+                    raise SessionPolicyError(
+                        "reasoning escalation requires a concise justification"
+                    )
+                escalation_key = (
+                    profile.execution_id or "local",
+                    profile.milestone_id,
+                    profile.role.value,
+                )
+                reservation = self._milestone_escalations.get(escalation_key)
+                if session.escalation_attempted or reservation is not None:
+                    raise SessionPolicyError(
+                        "role already used or reserved its milestone reasoning escalation"
+                    )
+            elif escalation_reason is not None:
+                raise SessionPolicyError("escalation reason supplied without an escalation")
+        if approval_policy is not None and approval_policy != session.approval_policy:
+            raise SessionPolicyError(
+                "turn approval policy differs from the authorized session policy"
+            )
+        if not prompt.strip():
+            raise ValueError("prompt must not be empty")
+
+        async with session.turn_lock:
+            if session.start_uncertain:
+                raise TurnStartAmbiguousError("a prior turn start has an unresolved outcome")
+            self._assert_session_start_policy(session)
+            try:
+                await asyncio.wait_for(
+                    self._turn_slots.acquire(), timeout=self.turn_slot_timeout
+                )
+            except TimeoutError as exc:
+                raise SessionPolicyError(
+                    "the managed turn concurrency limit is currently full"
+                ) from exc
+            client_message_id = str(uuid.uuid4())
+            session.turn_slot_token = client_message_id
+            request_maybe_active = False
+            try:
+                # Revalidate after every wait. Hook state, events and available
+                # quota can change while a session waits for its turn slot.
+                if session.agent_profile is not None:
+                    await self._refresh_session_hook_policy(session)
+                self._assert_session_start_policy(session)
+                await self._assert_inference_preconditions(effort)
+                baseline = await self._read_thread(thread_id)
+                _validate_read_thread(baseline, session)
+                self._assert_session_start_policy(session)
+                known_ids = _turn_ids(baseline)
+                unknown_active_turn = any(
+                    isinstance(item, dict)
+                    and item.get("status") == "inProgress"
+                    and item.get("id") not in session.turns
+                    for item in baseline["thread"].get("turns", [])
+                )
+                if unknown_active_turn or (
+                    session.ephemeral
+                    and _thread_state(baseline) == "active"
+                    and session.active_turn_id is None
+                ):
+                    session.start_uncertain = True
+                    raise TurnStartAmbiguousError(
+                        "thread has unowned active work; reconcile before starting"
+                    )
+                if session.active_turn_id is not None:
+                    active = session.turns.get(session.active_turn_id)
+                    if active is not None and active.status == "inProgress":
+                        raise SessionPolicyError("session already has an active turn")
+
+                # The reservation and last synchronous policy check are atomic
+                # with respect to other starters on this App Server instance.
+                async with self._escalation_lock:
+                    self._assert_session_start_policy(session)
+                    if is_escalation and escalation_key is not None:
+                        if escalation_key in self._milestone_escalations:
+                            raise SessionPolicyError(
+                                "role already used or reserved its milestone reasoning escalation"
+                            )
+                        self._milestone_escalations[escalation_key] = EscalationReservation(
+                            state="reserved", thread_id=thread_id, effort=effort
+                        )
+                        session.escalation_attempted = True
+                        session.escalation_state = "reserved"
+                    params = {
+                        "threadId": thread_id,
+                        "input": [{"type": "text", "text": prompt}],
+                        "model": CODEX_MODEL,
+                        "effort": effort,
+                        "serviceTierForTurn": STANDARD_SERVICE_TIER,
+                        "approvalPolicy": session.approval_policy,
+                        "clientUserMessageId": client_message_id,
+                    }
+                    session.starting_turn = True
+
+                # From here, cancellation or transport loss is ambiguous. Keep
+                # the slot and any escalation reservation until reconciliation.
+                request_maybe_active = True
+                try:
+                    response = await self._request(
+                        "turn/start", params, timeout=self.turn_start_timeout
+                    )
+                except (JsonRpcTimeoutError, JsonRpcTransportError) as exc:
+                    self._mark_ambiguous_start(session, known_ids, client_message_id)
+                    self._mark_escalation_ambiguous(session, escalation_key, effort)
+                    await self._reconcile_ambiguous_start(
+                        session, known_ids, client_message_id
+                    )
+                    raise TurnStartAmbiguousError(
+                        "turn/start transport ended ambiguously; outcome was reconciled "
+                        "and not retried"
+                    ) from exc
+                except asyncio.CancelledError:
+                    self._mark_ambiguous_start(session, known_ids, client_message_id)
+                    self._mark_escalation_ambiguous(session, escalation_key, effort)
+                    try:
+                        await asyncio.shield(
+                            self._reconcile_ambiguous_start(
+                                session, known_ids, client_message_id
+                            )
+                        )
+                    except Exception as exc:
+                        self.last_error = _safe_error_message(exc)
+                    raise
+                except JsonRpcError:
+                    session.starting_turn = False
+                    self._reject_escalation(session, escalation_key)
+                    self._release_turn_slot(session, client_message_id)
+                    request_maybe_active = False
+                    raise
+                turn = response.get("turn") if isinstance(response, dict) else None
+                turn_id = turn.get("id") if isinstance(turn, dict) else None
+                status = turn.get("status") if isinstance(turn, dict) else None
+                if not isinstance(turn_id, str) or status not in {
+                    "inProgress",
+                    *TERMINAL_TURN_STATES,
+                }:
+                    self._mark_ambiguous_start(session, known_ids, client_message_id)
+                    self._mark_escalation_ambiguous(session, escalation_key, effort)
+                    await self._reconcile_ambiguous_start(
+                        session, known_ids, client_message_id
+                    )
+                    raise TurnStartAmbiguousError(
+                        "Codex returned an invalid turn start response"
+                    )
+                if turn_id in session.turns:
+                    self._mark_ambiguous_start(session, known_ids, client_message_id)
+                    self._mark_escalation_ambiguous(session, escalation_key, effort)
+                    await self._reconcile_ambiguous_start(
+                        session, known_ids, client_message_id
+                    )
+                    raise TurnStartAmbiguousError("Codex reused a turn identifier")
+                if is_escalation:
+                    self._mark_escalation_used(session, escalation_key, effort)
+                elif session.agent_profile is not None:
+                    session.current_effort = effort
+                record = ManagedTurn(
+                    turn_id=turn_id,
+                    client_user_message_id=client_message_id,
+                    requested_effort=effort,
+                    status=status,
+                    slot_token=client_message_id,
+                )
+                session.turns[turn_id] = record
+                session.active_turn_id = turn_id if status == "inProgress" else None
+                session.starting_turn = False
+                session.start_uncertain = False
+                session.pending_baseline_turn_ids = None
+                session.pending_client_message_id = None
+                await self._replay_early_turn_events(session, turn_id)
+                if record.status in TERMINAL_TURN_STATES:
+                    self._release_turn_slot(session, record.slot_token)
+                return {
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "status": record.status,
+                    "requested_model": CODEX_MODEL,
+                    "requested_effort": effort,
+                    "effective_effort_confirmed": False,
+                    "service_tier": STANDARD_SERVICE_TIER,
+                    "profile_id": (
+                        session.agent_profile.profile_id
+                        if session.agent_profile is not None
+                        else None
+                    ),
+                    "escalation_reason": (
+                        escalation_reason if is_escalation else None
+                    ),
+                }
+            except BaseException:
+                if not request_maybe_active:
+                    self._release_turn_slot(session, client_message_id)
+                raise
+
+    def _assert_session_start_policy(self, session: ManagedSession) -> None:
         if not session.policy_confirmed or not session.delegation_disable_requested:
             raise SessionPolicyError(
                 "session policy is not confirmed or delegation is not disabled"
@@ -557,182 +833,79 @@ class CodexAppServer:
             raise SessionPolicyError("session hook inventory is not verified safe")
         if session.native_delegation_violation:
             raise SessionPolicyError("unmanaged child session observed; role policy is blocked")
+        if session.policy_violation_before_start or session.stop_required:
+            raise SessionPolicyError("session has a sticky policy violation requiring review")
         if not session.event_continuity_valid:
             raise SessionPolicyError("session event continuity needs state reconciliation")
-        if effort not in ALLOWED_EFFORTS:
-            raise ValueError(f"unsupported reasoning effort: {effort}")
-        if session.agent_profile is not None:
-            profile = session.agent_profile
-            if effort not in profile.allowed_efforts:
-                raise SessionPolicyError("requested effort exceeds this role and milestone profile")
-            if effort == profile.initial_effort:
-                if escalation_reason is not None:
-                    raise SessionPolicyError("escalation reason supplied without an escalation")
-            else:
-                if EFFORT_RANK[effort] < EFFORT_RANK[profile.initial_effort]:
-                    raise SessionPolicyError("reasoning downgrade is not permitted by this profile")
-                if (
-                    not isinstance(escalation_reason, str)
-                    or len(escalation_reason) > 500
-                    or len(escalation_reason.strip()) < 12
-                ):
-                    raise SessionPolicyError(
-                        "reasoning escalation requires a concise justification"
-                    )
-                escalation_key = (
-                    profile.execution_id or "local",
-                    profile.milestone_id,
-                    profile.role.value,
-                )
-                if session.escalation_attempted or escalation_key in self._milestone_escalations:
-                    raise SessionPolicyError("role already used its milestone reasoning escalation")
-        if approval_policy is not None and approval_policy != session.approval_policy:
-            raise SessionPolicyError(
-                "turn approval policy differs from the authorized session policy"
-            )
-        if not prompt.strip():
-            raise ValueError("prompt must not be empty")
-        if session.agent_profile is not None:
-            await self._refresh_session_hook_policy(session)
-        await self._assert_inference_preconditions(effort)
-        async with session.turn_lock:
-            if session.start_uncertain:
-                raise TurnStartAmbiguousError("a prior turn start has an unresolved outcome")
-            if session.active_turn_id is not None:
-                active = session.turns.get(session.active_turn_id)
-                if active is not None and active.status == "inProgress":
-                    raise SessionPolicyError("session already has an active turn")
-            baseline = await self._read_thread(thread_id)
-            _validate_read_thread(baseline, session)
-            known_ids = _turn_ids(baseline)
-            unknown_active_turn = any(
-                isinstance(item, dict)
-                and item.get("status") == "inProgress"
-                and item.get("id") not in session.turns
-                for item in baseline["thread"].get("turns", [])
-            )
-            if unknown_active_turn or (
-                session.ephemeral
-                and _thread_state(baseline) == "active"
-                and session.active_turn_id is None
-            ):
-                session.start_uncertain = True
-                raise TurnStartAmbiguousError(
-                    "thread has unowned active work; reconcile before starting"
-                )
-            client_message_id = str(uuid.uuid4())
-            try:
-                await asyncio.wait_for(
-                    self._turn_slots.acquire(), timeout=self.turn_slot_timeout
-                )
-            except TimeoutError as exc:
-                raise SessionPolicyError(
-                    "the managed turn concurrency limit is currently full"
-                ) from exc
-            session.turn_slot_token = client_message_id
-            params = {
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": prompt}],
-                "model": CODEX_MODEL,
-                "effort": effort,
-                "serviceTierForTurn": STANDARD_SERVICE_TIER,
-                "approvalPolicy": session.approval_policy,
-                "clientUserMessageId": client_message_id,
-            }
-            session.starting_turn = True
-            if (
-                session.agent_profile is not None
-                and effort != session.agent_profile.initial_effort
-            ):
-                # Ambiguous requests keep the escalation consumed until the
-                # supervisor reconciles the milestone-level policy.
-                session.escalation_attempted = True
-                self._milestone_escalations.add(
-                    (
-                        session.agent_profile.execution_id or "local",
-                        session.agent_profile.milestone_id,
-                        session.agent_profile.role.value,
-                    )
-                )
-            try:
-                response = await self._request(
-                    "turn/start", params, timeout=self.turn_start_timeout
-                )
-            except (JsonRpcTimeoutError, JsonRpcTransportError) as exc:
-                self._mark_ambiguous_start(session, known_ids, client_message_id)
-                await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
-                raise TurnStartAmbiguousError(
-                    "turn/start transport ended ambiguously; outcome was reconciled and not retried"
-                ) from exc
-            except asyncio.CancelledError:
-                self._mark_ambiguous_start(session, known_ids, client_message_id)
-                try:
-                    await self._reconcile_ambiguous_start(
-                        session, known_ids, client_message_id
-                    )
-                except Exception as exc:
-                    self.last_error = _safe_error_message(exc)
-                raise
-            except JsonRpcError:
-                session.starting_turn = False
-                if (
-                    session.agent_profile is not None
-                    and effort != session.agent_profile.initial_effort
-                ):
-                    session.escalation_attempted = False
-                    self._milestone_escalations.discard(
-                        (
-                            session.agent_profile.execution_id or "local",
-                            session.agent_profile.milestone_id,
-                            session.agent_profile.role.value,
-                        )
-                    )
-                self._release_turn_slot(session, client_message_id)
-                raise
-            turn = response.get("turn") if isinstance(response, dict) else None
-            turn_id = turn.get("id") if isinstance(turn, dict) else None
-            status = turn.get("status") if isinstance(turn, dict) else None
-            if not isinstance(turn_id, str) or status not in {"inProgress", *TERMINAL_TURN_STATES}:
-                self._mark_ambiguous_start(session, known_ids, client_message_id)
-                await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
-                raise TurnStartAmbiguousError("Codex returned an invalid turn start response")
-            if turn_id in session.turns:
-                self._mark_ambiguous_start(session, known_ids, client_message_id)
-                await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
-                raise TurnStartAmbiguousError("Codex reused a turn identifier")
-            record = ManagedTurn(
-                turn_id=turn_id,
-                client_user_message_id=client_message_id,
-                requested_effort=effort,
-                status=status,
-                slot_token=client_message_id,
-            )
-            session.turns[turn_id] = record
-            session.active_turn_id = turn_id if status == "inProgress" else None
-            session.starting_turn = False
-            session.start_uncertain = False
-            session.pending_baseline_turn_ids = None
-            session.pending_client_message_id = None
-            await self._replay_early_turn_events(session, turn_id)
-            if record.status in TERMINAL_TURN_STATES:
-                self._release_turn_slot(session, record.slot_token)
-            return {
-                "thread_id": thread_id,
-                "turn_id": turn_id,
-                "status": record.status,
-                "requested_model": CODEX_MODEL,
-                "requested_effort": effort,
-                "effective_effort_confirmed": False,
-                "service_tier": STANDARD_SERVICE_TIER,
-                "profile_id": (
-                    session.agent_profile.profile_id
-                    if session.agent_profile is not None
-                    else None
-                ),
-                "escalation_reason": (
-                    escalation_reason if session.agent_profile is not None else None
-                ),
-            }
+
+    def _mark_escalation_ambiguous(
+        self,
+        session: ManagedSession,
+        key: tuple[str, str, str] | None,
+        effort: str,
+    ) -> None:
+        if key is None:
+            return
+        reservation = self._milestone_escalations.get(key)
+        if reservation is not None and reservation.thread_id == session.thread_id:
+            reservation.state = "ambiguous"
+            reservation.effort = effort
+            session.escalation_attempted = True
+            session.escalation_state = "ambiguous"
+
+    def _reject_escalation(
+        self, session: ManagedSession, key: tuple[str, str, str] | None
+    ) -> None:
+        if key is None:
+            return
+        reservation = self._milestone_escalations.get(key)
+        if reservation is not None and reservation.thread_id == session.thread_id:
+            if reservation.state == "reserved":
+                self._milestone_escalations.pop(key, None)
+                session.escalation_attempted = False
+                session.escalation_state = "rejected_confirmed"
+
+    def _mark_escalation_used(
+        self,
+        session: ManagedSession,
+        key: tuple[str, str, str] | None,
+        effort: str,
+    ) -> None:
+        if key is None:
+            return
+        reservation = self._milestone_escalations.get(key)
+        if reservation is not None and reservation.thread_id == session.thread_id:
+            reservation.state = "used"
+            reservation.effort = effort
+        session.escalation_attempted = True
+        session.escalation_state = "used"
+        session.current_effort = effort
+
+    def _reconcile_session_escalation(self, session: ManagedSession) -> None:
+        if session.agent_profile is None:
+            return
+        key = (
+            session.agent_profile.execution_id or "local",
+            session.agent_profile.milestone_id,
+            session.agent_profile.role.value,
+        )
+        reservation = self._milestone_escalations.get(key)
+        if reservation is not None and reservation.thread_id == session.thread_id:
+            self._mark_escalation_used(session, key, reservation.effort)
+
+    @staticmethod
+    def _record_policy_violation(session: ManagedSession, reason: str) -> None:
+        active = session.starting_turn or (
+            session.active_turn_id is not None
+            and session.turns.get(session.active_turn_id) is not None
+            and session.turns[session.active_turn_id].status == "inProgress"
+        )
+        if active:
+            session.policy_violation_during_turn = True
+            session.stop_required = True
+            session.stop_required_reason = reason
+        else:
+            session.policy_violation_before_start = True
 
     async def interrupt_turn(
         self,
@@ -863,6 +1036,41 @@ class CodexAppServer:
             "active_turn_id": session.active_turn_id,
             "event_continuity_valid": session.event_continuity_valid,
             "execution_policy_confirmed": session.policy_confirmed,
+            "workspace_scope_confirmed": session.workspace_scope_confirmed,
+            "approval_policy_requested": session.approval_policy,
+            "sandbox_requested": session.sandbox,
+            "full_access_mode_confirmed": (
+                session.policy_confirmed and session.sandbox == "danger-full-access"
+            ),
+            "network_access_requested": (
+                session.permission_requested.network_access
+                if session.permission_requested is not None
+                else False
+            ),
+            "network_access_confirmed": (
+                session.policy_confirmed and session.sandbox != "danger-full-access"
+            ),
+            "network_access_effective": (
+                session.permission_requested.network_access
+                if session.policy_confirmed and session.sandbox != "danger-full-access"
+                else None
+            ),
+            "additional_roots_requested": (
+                list(session.permission_requested.additional_roots)
+                if session.permission_requested is not None
+                else []
+            ),
+            "additional_roots_confirmed": (
+                session.policy_confirmed
+                and session.sandbox != "danger-full-access"
+            ),
+            "additional_roots_effective": (
+                list(session.permission_requested.additional_roots)
+                if session.policy_confirmed
+                and session.sandbox != "danger-full-access"
+                and session.permission_requested is not None
+                else None
+            ),
             "delegation_disable_requested": session.delegation_disable_requested,
             "native_delegation_disable_confirmed": False,
             "native_delegation_behavior_tested": False,
@@ -890,6 +1098,12 @@ class CodexAppServer:
             ),
             "effective_effort_confirmed": False,
             "escalation_attempted": session.escalation_attempted,
+            "escalation_state": session.escalation_state,
+            "current_effort_requested": session.current_effort,
+            "policy_violation_before_start": session.policy_violation_before_start,
+            "policy_violation_during_turn": session.policy_violation_during_turn,
+            "stop_required": session.stop_required,
+            "stop_required_reason": session.stop_required_reason,
         }
 
     def subscribe_events(self, thread_id: str) -> CodexEventSubscription:
@@ -1018,6 +1232,7 @@ class CodexAppServer:
                         )
                     session.start_uncertain = False
                     session.pending_baseline_turn_ids = None
+                    self._reconcile_session_escalation(session)
         session.event_continuity_valid = True
         for subscriber in tuple(session.subscribers):
             subscriber.reset_after_reconciliation()
@@ -1113,6 +1328,7 @@ class CodexAppServer:
         session.start_uncertain = False
         session.pending_baseline_turn_ids = None
         session.pending_client_message_id = None
+        self._reconcile_session_escalation(session)
 
     async def _assert_inference_preconditions(self, effort: str) -> None:
         account_response = await self._request("account/read", {"refreshToken": False})
@@ -1238,6 +1454,9 @@ class CodexAppServer:
                         if parent is not None and event.method == "thread/started":
                             parent.event_continuity_valid = False
                             parent.native_delegation_violation = True
+                            self._record_policy_violation(
+                                parent, "unmanaged child session observed"
+                            )
                             self.last_error = "unmanaged_child_session_observed"
                             for subscription in tuple(parent.subscribers):
                                 subscription.invalidate(
@@ -1265,6 +1484,7 @@ class CodexAppServer:
         }:
             session.hooks_policy_confirmed = False
             session.hooks_policy_violation = True
+            self._record_policy_violation(session, "unexpected Codex hook execution observed")
             self.last_error = "unexpected_codex_hook_execution_observed"
         params = event.params if isinstance(event.params, dict) else {}
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -1403,6 +1623,8 @@ def _verify_session_policy(
     workspace: Path,
     approval_policy: str,
     sandbox: str,
+    network_access: bool = False,
+    additional_roots: tuple[str, ...] = (),
 ) -> bool:
     if not isinstance(response, dict):
         raise SessionPolicyError("Codex returned an invalid session policy response")
@@ -1418,24 +1640,33 @@ def _verify_session_policy(
     if response.get("cwd") != str(workspace) or thread.get("cwd") != str(workspace):
         raise SessionPolicyError("Codex did not confirm the authorized workspace")
     roots = response.get("runtimeWorkspaceRoots")
-    if not isinstance(roots, list) or roots != [str(workspace)]:
+    expected_runtime_roots = [str(workspace), *additional_roots]
+    if not isinstance(roots, list) or roots != expected_runtime_roots:
         raise SessionPolicyError("Codex did not confirm the runtime workspace boundary")
     policy = response.get("sandbox")
-    expected_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
+    expected_type = {
+        "read-only": "readOnly",
+        "workspace-write": "workspaceWrite",
+        "danger-full-access": "dangerFullAccess",
+    }[sandbox]
     if not isinstance(policy, dict) or policy.get("type") != expected_type:
         raise SessionPolicyError("Codex did not confirm the requested workspace sandbox")
+    if sandbox == "danger-full-access":
+        # Codex confirms this mode, but it does not expose a workspace boundary
+        # or a separate network bit for it. Callers must never treat it as a sandbox.
+        return True
     writable_roots = policy.get("writableRoots", [])
     if not isinstance(writable_roots, list):
         raise SessionPolicyError("Codex returned an invalid writable workspace root list")
     if sandbox == "workspace-write":
-        if writable_roots != [str(workspace)]:
+        if writable_roots != list(additional_roots):
             raise SessionPolicyError(
-                "Codex did not confirm the exact authorized writable workspace root"
+                "Codex did not confirm the exact authorized writable roots"
             )
     elif writable_roots:
         raise SessionPolicyError("Codex returned writable roots for a read-only session")
-    if policy.get("networkAccess", False) is not False:
-        raise SessionPolicyError("Codex returned an unauthorized network permission")
+    if policy.get("networkAccess", False) is not network_access:
+        raise SessionPolicyError("Codex did not confirm the requested network permission")
     return True
 
 
@@ -1511,8 +1742,10 @@ def _absolute_directory(value: str | Path) -> Path:
 def _validate_thread_policy(approval_policy: str, sandbox: str) -> None:
     if approval_policy not in {"never", "on-request"}:
         raise ValueError("supported approval policies are 'never' or 'on-request'")
-    if sandbox not in {"read-only", "workspace-write"}:
-        raise ValueError("supported sandbox modes are 'read-only' or 'workspace-write'")
+    if sandbox not in {"read-only", "workspace-write", "danger-full-access"}:
+        raise ValueError(
+            "supported sandbox modes are 'read-only', 'workspace-write', or 'danger-full-access'"
+        )
 
 
 def _with_delegation_disabled(command: tuple[str, ...]) -> tuple[str, ...]:

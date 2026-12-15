@@ -123,7 +123,7 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 
 - Las entradas antiguas de checkpoint siguen siendo legibles, pero sin tree SHA no califican como resultado de publicación validado. Se conserva el historial sin migrar contenido y se pide una reconciliación explícita o un nuevo checkpoint.
 
-## AS03-D21 — Perfiles versionados y límites efectivos
+## AS03-D21 — Perfiles versionados y límites efectivos (histórico; actualizado por D31)
 
 - `profiles-v1.json` fija Luna/tier estándar, permisos por rol y skills permitidas. Orchestrator usa `read-only`; Implementer y Validator usan `workspace-write`, sin red ni raíces adicionales. Full access queda fuera del perfil hasta poder autorizarlo y verificarlo sin ambigüedad.
 - Esfuerzos por rol/hito se heredan del manifiesto AS.02, se intersectan con el catálogo actual y se envían explícitamente. Solo se reportan como solicitados. El límite de una escalada por rol/hito/ejecución vive en memoria del App Server; AS.05 debe persistirlo antes de automatizar o reanudar entre procesos.
@@ -139,7 +139,7 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - `hooks/list` se usa antes de crear sesiones de rol y antes de reanudar/iniciar turnos. Inventario incompleto, warnings, errores o hooks habilitados bloquean. Los eventos `hook/started` y `hook/completed` bloquean. No se configuran hooks propios ni se modifica el estado global; la consulta preflight no bloquea cambios de configuración concurrentes. Una consulta real sin inferencia con CLI 0.175.0 observó un workspace temporal, cero hooks habilitados, cero warnings/errors y cero turnos iniciados; App Server no devolvió su versión.
 - Los eventos App Server son suficientes para el seguimiento objetivo de AS.03, así que no se añade hook de escritura ni de resumen. La lista de eventos soportados del release incluye `preToolUse`, `preCompact`, `sessionStart`, `subagentStart/Stop`, `stop` e `interrupt`.
 
-## AS03-D24 — Contratos, alcance por rol y continuidad
+## AS03-D24 — Contratos, alcance por rol y continuidad (snapshot actualizado por D29)
 
 - TaskRequest, autorización, tres resultados de rol y ContinuityPacket tienen esquemas JSON v1 estrictos. Una propuesta nunca amplía workspace, SHA, esfuerzo, permisos, referencias, entregables o publicación autorizados. Se rechazan planes que no fijen Luna, workspaces no canónicos y referencias externas/traversal.
 - Validator compara entradas de árbol Git antes/después y limita sus cambios netos a paths exactos de evidencia autorizados; Implementer se limita a su scope; Orchestrator no puede cambiar el árbol. `validator_result_matches()` liga identidad y tree SHA actual; todavía no autoriza ni cierra ejecuciones. La exclusión de escritores mientras se valida y publica corresponde a AS.05.
@@ -154,6 +154,30 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - La resolución rechaza un plan que no fije explícitamente `gpt-6-luna`; valida esfuerzos malformados y paths/workspaces canónicos. Los identificadores y referencias de contratos tienen formatos acotados, y los IDs de Validator y `tree SHA` deben coincidir antes de aceptar una aprobación.
 - Las sesiones revalidan el perfil resuelto, incluida identidad, skills, instrucciones, esfuerzo y permisos antes de consultar hooks o crear el hilo. Un Validator no puede ampliar una autorización exacta mediante el nombre de un directorio. La comparación de árbol detecta los cambios netos posteriores; no impide una escritura transitoria que después se revierta. La aprobación tampoco equivale a exclusión de escritores, que pertenece a AS.05.
 
-## AS03-D27 — Confirmación exacta del workspace
+## AS03-D27 — Confirmación exacta del workspace (actualizado por D31)
 
 - `thread/start` debe devolver exactamente una raíz runtime y, en `workspace-write`, exactamente esa raíz escribible; un permiso discrepante deja el hilo propio registrado pero bloqueado, sin inicio de turnos. El contrato 0.175.0 no contiene RPC de cierre individual de hilo, por lo que un hilo persistente incorrectamente configurado podría seguir en el historial de Codex. La regresión es simulada.
+
+## AS03.1-D28 — Identificadores de proyecto
+
+- Todos los contratos de rol usan el mismo patrón de IDs que plan-v1 (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`). Los ejemplos y planes ajenos siguen siendo válidos; el esquema de planificación no se adapta al error de AS.03.
+
+## AS03.1-D29 — Árbol y aprobación del Validator
+
+- Comparar snapshots del árbol Git completo, no solo el conjunto dirty, para detectar eliminaciones/restauraciones, modos, tipos y renombres. La preparación temporal de Git aplica filtros configurados y produce el tree SHA.
+- Identidad/tree, veredicto, criterios, evidencia objetiva de checks y refs disponibles son controles independientes. Este gate no publica ni cierra hitos. Ignored files, metadatos Git, efectos externos y escrituras transitorias no quedan garantizados; AS.05 excluye escritores durante revisión/publicación.
+
+## AS03.1-D30 — Reserva de escalados y vigencia de permisos
+
+- Reservar bajo lock un único aumento de esfuerzo por rol/hito/ejecución. Rechazo explícito libera; inicio ambiguo bloquea; tras reconciliar un turno aceptado, el esfuerzo pasa a vigente para continuaciones sin nuevo escalado. El estado es volátil hasta AS.05.
+- Revalidar hooks, delegación, continuidad, cuenta/modelo/cuota y política tras esperas y antes del RPC. Violación durante un turno activa `stop_required`; AS.04/AS.05 implementan supervisión/interrupción y persistencia.
+
+## AS03.1-D31 — Permisos Codex verificables
+
+- Mantener perfiles predeterminados Orchestrator read-only y otros workspace-write, approval `never`, sin red ni raíces extra. `sandbox_workspace_write.writable_roots` es una lista de raíces adicionales; el CWD/workspace se confirma por runtime roots. Red/raíces extra requieren autorización explícita y cotejo de respuesta.
+- El contrato 0.175.0 no permite habilitar red per-thread en read-only; se rechaza. Full access se puede solicitar y verificar como modo, nunca como sandbox: requiere autorización explícita, no se usa por defecto ni en la comprobación real y no hay flujo UI/API aún. No confirma raíces/red separadas.
+
+## AS03.1-D32 — Límite de delegación
+
+- El release 0.175.0 documenta `disable_native_tools` para ocultar herramientas nativas; el código no crea colaboración v2 cuando el flag está activo. La petición por hilo no vuelve en la respuesta, por lo que no se etiqueta como efectiva sin observación real.
+- El App Server admite un RPC `process/spawn` de cliente sin sandbox, que Agent Studio no reenvía. Terminal model-facing ejecuta en sandbox, pero puede lanzar procesos hijos dentro de sus límites. No se verificó acceso a credenciales/red ni se realizaron pruebas con la cuenta del usuario. Mantener autonomía bloqueada hasta control verificable o autorización humana del riesgo residual.

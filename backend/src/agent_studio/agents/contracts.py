@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from agent_studio.agents.configuration import ALLOWED_EFFORTS, CODEX_MODEL
+from agent_studio.agents.configuration import (
+    ALLOWED_EFFORTS,
+    CODEX_MODEL,
+    MILESTONE_ID_PATTERN,
+)
 
 
 class ContractModel(BaseModel):
@@ -24,22 +30,38 @@ class ContractRole(StrEnum):
 
 class ContractPermission(ContractModel):
     approval_policy: Literal["never"]
-    sandbox: Literal["read-only", "workspace-write"]
-    network_access: Literal[False] = False
+    sandbox: Literal["read-only", "workspace-write", "danger-full-access"]
+    network_access: bool = False
     additional_roots: list[str] = Field(default_factory=list, max_length=4)
     allow_publish: Literal[False] = False
+    explicit_full_access_authorization: bool = False
+    explicit_network_authorization: bool = False
+    explicit_roots_authorization: bool = False
 
     @model_validator(mode="after")
     def reject_unavailable_permissions(self) -> ContractPermission:
-        if self.additional_roots:
-            raise ValueError("additional workspace roots are unavailable in AS.03")
+        if self.sandbox == "danger-full-access":
+            if not self.explicit_full_access_authorization:
+                raise ValueError("full access requires explicit authorization")
+            if self.network_access or self.additional_roots:
+                raise ValueError("full access cannot confirm separate network or root policies")
+        if self.sandbox == "read-only" and (self.network_access or self.additional_roots):
+            raise ValueError("read-only does not support network or writable-root overrides")
+        if self.network_access and not self.explicit_network_authorization:
+            raise ValueError("network access requires explicit authorization")
+        if self.additional_roots and not self.explicit_roots_authorization:
+            raise ValueError("additional writable roots require explicit authorization")
+        if len(set(self.additional_roots)) != len(self.additional_roots):
+            raise ValueError("additional writable roots must be unique")
+        if any(not _safe_absolute_workspace(root) for root in self.additional_roots):
+            raise ValueError("additional writable roots must be canonical absolute paths")
         return self
 
 
 class TaskRequest(ContractModel):
     schema_version: Literal["1.0"]
     execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-    milestone_id: str = Field(pattern=r"^AS\.\d{2}(?:\.\d+)?$")
+    milestone_id: str = Field(pattern=MILESTONE_ID_PATTERN)
     task_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
     requesting_role: ContractRole
     recipient_role: Literal["implementer", "validator"]
@@ -77,7 +99,7 @@ class TaskRequest(ContractModel):
 
 class TaskAuthorization(ContractModel):
     execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-    milestone_id: str = Field(pattern=r"^AS\.\d{2}(?:\.\d+)?$")
+    milestone_id: str = Field(pattern=MILESTONE_ID_PATTERN)
     allowed_task_ids: list[str] = Field(min_length=1, max_length=64)
     authorized_scope: list[str] = Field(min_length=1, max_length=64)
     authorized_acceptance_criteria: list[str] = Field(min_length=1, max_length=64)
@@ -120,7 +142,7 @@ class CommandEvidence(ContractModel):
 class ImplementerResult(ContractModel):
     schema_version: Literal["1.0"]
     execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-    milestone_id: str = Field(pattern=r"^AS\.\d{2}(?:\.\d+)?$")
+    milestone_id: str = Field(pattern=MILESTONE_ID_PATTERN)
     task_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
     work_summary: str = Field(min_length=1, max_length=4000)
     changed_files: list[str] = Field(default_factory=list, max_length=512)
@@ -178,7 +200,7 @@ class ValidationFinding(ContractModel):
 class ValidatorResult(ContractModel):
     schema_version: Literal["1.0"]
     execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-    milestone_id: str = Field(pattern=r"^AS\.\d{2}(?:\.\d+)?$")
+    milestone_id: str = Field(pattern=MILESTONE_ID_PATTERN)
     task_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
     verdict: ValidatorVerdict
     reviewed_tree_sha: str = Field(pattern=r"^[0-9a-f]{40,64}$")
@@ -202,7 +224,7 @@ class ValidatorResult(ContractModel):
 class OrchestratorSummary(ContractModel):
     schema_version: Literal["1.0"]
     execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-    milestone_id: str = Field(pattern=r"^AS\.\d{2}(?:\.\d+)?$")
+    milestone_id: str = Field(pattern=MILESTONE_ID_PATTERN)
     state: Literal["completed", "blocked", "incomplete", "in_progress"]
     tasks_completed: list[str] = Field(default_factory=list, max_length=128)
     decisions: list[str] = Field(default_factory=list, max_length=64)
@@ -220,7 +242,7 @@ class OrchestratorSummary(ContractModel):
 class ContinuityPacket(ContractModel):
     schema_version: Literal["1.0"]
     execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-    milestone_id: str = Field(pattern=r"^AS\.\d{2}(?:\.\d+)?$")
+    milestone_id: str = Field(pattern=MILESTONE_ID_PATTERN)
     role: ContractRole
     objective: str = Field(min_length=1, max_length=2000)
     specification_refs: list[str] = Field(default_factory=list, max_length=64)
@@ -287,12 +309,101 @@ def validator_result_matches(
     task_id: str,
     current_tree_sha: str,
 ) -> bool:
-    """Bind a Validator result to the authorized identity and exact current tree."""
+    """Check identity and tree only; this is deliberately not an approval gate."""
     return (
         result.execution_id == execution_id
         and result.milestone_id == milestone_id
         and result.task_id == task_id
         and validate_validator_tree(result, current_tree_sha)
+    )
+
+
+@dataclass(frozen=True)
+class ValidatorApprovalAssessment:
+    """Independent checks required before a Validator result can be actionable."""
+
+    identity_matches: bool
+    tree_matches: bool
+    approved_verdict: bool
+    required_criteria_covered: bool
+    required_checks_passed: bool
+    evidence_refs_exist: bool
+    no_blocking_findings: bool
+    missing_criteria: tuple[str, ...]
+    missing_checks: tuple[str, ...]
+    unknown_evidence_refs: tuple[str, ...]
+
+    @property
+    def approval_ready(self) -> bool:
+        return all(
+            (
+                self.identity_matches,
+                self.tree_matches,
+                self.approved_verdict,
+                self.required_criteria_covered,
+                self.required_checks_passed,
+                self.evidence_refs_exist,
+                self.no_blocking_findings,
+            )
+        )
+
+
+def assess_validator_approval(
+    result: ValidatorResult,
+    *,
+    execution_id: str,
+    milestone_id: str,
+    task_id: str,
+    current_tree_sha: str,
+    required_criterion_ids: set[str] | frozenset[str],
+    required_check_ids: set[str] | frozenset[str],
+    verified_checks: Mapping[str, CommandEvidence],
+    available_evidence_refs: set[str] | frozenset[str],
+) -> ValidatorApprovalAssessment:
+    """Assess a Validator result without treating agent claims as tool evidence.
+
+    ``verified_checks`` and ``available_evidence_refs`` must be populated by
+    backend-owned tool/persistence records. Agent-declared result fields alone
+    are not objective evidence and never authorize publication or closure.
+    """
+    required_criteria = frozenset(required_criterion_ids)
+    covered_criteria = frozenset(result.criteria_covered)
+    missing_criteria = tuple(sorted(required_criteria - covered_criteria))
+    missing_checks = tuple(
+        sorted(
+            check_id
+            for check_id in required_check_ids
+            if (
+                (evidence := verified_checks.get(check_id)) is None
+                or evidence.command_id != check_id
+                or evidence.exit_code != 0
+                or evidence.truncated
+                or not evidence.required
+            )
+        )
+    )
+    refs = set(result.evidence_refs)
+    refs.update(ref for finding in result.findings for ref in finding.evidence_refs)
+    unknown_refs = tuple(sorted(refs - set(available_evidence_refs)))
+    identity_matches = (
+        result.execution_id == execution_id
+        and result.milestone_id == milestone_id
+        and result.task_id == task_id
+    )
+    return ValidatorApprovalAssessment(
+        identity_matches=identity_matches,
+        tree_matches=validate_validator_tree(result, current_tree_sha),
+        approved_verdict=result.verdict == ValidatorVerdict.APPROVED,
+        required_criteria_covered=bool(required_criteria) and not missing_criteria,
+        required_checks_passed=not missing_checks,
+        evidence_refs_exist=bool(result.evidence_refs) and not unknown_refs,
+        no_blocking_findings=not any(
+            finding.severity in {FindingSeverity.BLOCKING, FindingSeverity.MAJOR}
+            for finding in result.findings
+        ),
+        missing_criteria=missing_criteria,
+        missing_checks=missing_checks,
+        unknown_evidence_refs=unknown_refs,
     )
 
 
@@ -320,7 +431,10 @@ def _safe_repo_path(value: str) -> bool:
     ):
         return False
     parts = value.split("/")
-    return all(part not in {"", ".", ".."} for part in parts)
+    return all(
+        part not in {"", ".", "..", ".git", ".gitmodules"}
+        for part in parts
+    )
 
 
 def _path_is_within_scope(path: str, scope: str) -> bool:

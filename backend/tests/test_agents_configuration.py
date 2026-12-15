@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -29,11 +30,13 @@ from agent_studio.agents.contracts import (
     ContractRole,
     FindingSeverity,
     ImplementerResult,
+    OrchestratorSummary,
     TaskAuthorization,
     TaskRequest,
     ValidationFinding,
     ValidatorResult,
     ValidatorVerdict,
+    assess_validator_approval,
     validate_task_authorization,
     validate_validator_tree,
     validator_result_matches,
@@ -83,6 +86,99 @@ def test_versioned_json_schemas_are_valid_and_forbid_extra_fields() -> None:
         (ROOT / "backend/src/agent_studio/agents/data/profiles-v1.json").read_text()
     )
     Draft202012Validator(profiles_schema).validate(profiles)
+
+
+def test_project_milestone_ids_match_plan_v1_across_examples_and_contracts() -> None:
+    identifier_pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    ids = ("EX.01", "DEMO.01", "GEO.01", "UI.02B", "FIX.05.2")
+    plan_schema = json.loads((ROOT / "schemas/plan-v1.schema.json").read_text())
+    for example in (
+        ROOT / "examples/plan-v1-minimal/plan.yaml",
+        ROOT / "examples/plan-v1-complete/plan.yaml",
+    ):
+        plan = yaml.safe_load(example.read_text())
+        Draft202012Validator(plan_schema).validate(plan)
+        for milestone in plan["milestones"]:
+            resolve_profile(
+                "implementer",
+                milestone["id"],
+                plan,
+                supported_reasoning_efforts=SUPPORTED,
+            )
+
+    for milestone_id in ids:
+        assert re.fullmatch(identifier_pattern, milestone_id)
+        plan = {
+            "defaults": {
+                "model": "gpt-6-luna",
+                "reasoning": {
+                    role.value: {"initial": "low", "max": "medium"}
+                    for role in AgentRole
+                },
+            },
+            "milestones": [{"id": milestone_id}],
+        }
+        resolve_profile(
+            "implementer",
+            milestone_id,
+            plan,
+            supported_reasoning_efforts=SUPPORTED,
+        )
+        task = _task(milestone_id=milestone_id)
+        authorization = TaskAuthorization(
+            execution_id="exec-001",
+            milestone_id=milestone_id,
+            allowed_task_ids=[task.task_id],
+            authorized_scope=task.scope,
+            authorized_acceptance_criteria=task.acceptance_criteria,
+            allowed_deliverables=task.expected_deliverables,
+            recipient_role="implementer",
+            base_sha=task.base_sha,
+            workspace=task.workspace,
+            effort=task.effort,
+            permission=task.permission,
+        )
+        implementer = ImplementerResult(
+            schema_version="1.0",
+            execution_id="exec-001",
+            milestone_id=milestone_id,
+            task_id=task.task_id,
+            work_summary="Worked on the authorized task",
+        )
+        validator = ValidatorResult(
+            schema_version="1.0",
+            execution_id="exec-001",
+            milestone_id=milestone_id,
+            task_id=task.task_id,
+            verdict=ValidatorVerdict.INCOMPLETE,
+            reviewed_tree_sha="a" * 40,
+        )
+        summary = OrchestratorSummary(
+            schema_version="1.0",
+            execution_id="exec-001",
+            milestone_id=milestone_id,
+            state="in_progress",
+        )
+        continuity = ContinuityPacket(
+            schema_version="1.0",
+            execution_id="exec-001",
+            milestone_id=milestone_id,
+            role=ContractRole.IMPLEMENTER,
+            objective="Continue the authorized task",
+            base_sha="a" * 40,
+            workspace="/tmp/worktree",
+        )
+        objects = (
+            ("agent-task-v1.schema.json", task),
+            ("agent-task-authorization-v1.schema.json", authorization),
+            ("agent-implementer-result-v1.schema.json", implementer),
+            ("agent-validator-result-v1.schema.json", validator),
+            ("agent-orchestrator-summary-v1.schema.json", summary),
+            ("agent-continuity-packet-v1.schema.json", continuity),
+        )
+        for filename, model in objects:
+            schema = json.loads((ROOT / "schemas" / filename).read_text())
+            Draft202012Validator(schema).validate(model.model_dump(mode="json"))
 
 
 def test_profile_resolution_uses_milestone_overrides_and_selects_context() -> None:
@@ -168,6 +264,18 @@ def test_role_profiles_are_distinct_and_permissions_do_not_escalate() -> None:
             supported_reasoning_efforts=SUPPORTED,
             permission=PermissionProfile(sandbox="danger-full-access"),
         )
+    full_access = resolve_profile(
+        "implementer",
+        "AS.02",
+        PLAN,
+        supported_reasoning_efforts=SUPPORTED,
+        permission=PermissionProfile(
+            sandbox="danger-full-access",
+            explicit_full_access_authorization=True,
+        ),
+    )
+    assert full_access.permission.explicit_full_access_authorization
+    assert full_access.permission.sandbox == "danger-full-access"
     with pytest.raises(AgentConfigurationError, match="widens"):
         resolve_profile(
             "orchestrator",
@@ -313,6 +421,8 @@ def test_task_contract_and_backend_authorization_reject_widening() -> None:
         _task(scope=["../outside"])
     with pytest.raises(ValidationError, match="task scope"):
         _task(scope=["https://example.invalid/path"])
+    with pytest.raises(ValidationError, match="task scope"):
+        _task(scope=[".git/config"])
     with pytest.raises(ValidationError, match="task reference"):
         _task(references=["https://example.invalid/path"])
     with pytest.raises(ValidationError, match="workspace must be canonical"):
@@ -332,7 +442,7 @@ def test_task_contract_and_backend_authorization_reject_widening() -> None:
             work_summary="Done",
             changed_files=["https://example.invalid/file"],
         )
-    with pytest.raises(ValidationError, match="additional workspace roots"):
+    with pytest.raises(ValidationError, match="additional writable roots"):
         _task(
             permission={
                 **task.permission.model_dump(),
@@ -443,6 +553,77 @@ def test_validator_findings_verdicts_and_tree_binding() -> None:
             reviewed_tree_sha="c" * 40,
             findings=[major],
         )
+
+
+def test_validator_approval_requires_identity_tree_criteria_checks_and_real_evidence() -> None:
+    result = ValidatorResult(
+        schema_version="1.0",
+        execution_id="exec-001",
+        milestone_id="AS.03",
+        task_id="review",
+        verdict=ValidatorVerdict.APPROVED,
+        reviewed_tree_sha="c" * 40,
+        criteria_covered=["AC-01"],
+        evidence_refs=["command:unit"],
+    )
+    check = CommandEvidence(
+        command_id="unit",
+        exit_code=0,
+        duration_ms=25,
+        stdout_bytes=0,
+        stderr_bytes=0,
+        stdout_sha256="d" * 64,
+        stderr_sha256="e" * 64,
+        truncated=False,
+        required=True,
+    )
+    kwargs = {
+        "execution_id": "exec-001",
+        "milestone_id": "AS.03",
+        "task_id": "review",
+        "current_tree_sha": "c" * 40,
+        "required_criterion_ids": {"AC-01"},
+        "required_check_ids": {"unit"},
+        "verified_checks": {"unit": check},
+        "available_evidence_refs": {"command:unit"},
+    }
+    assessment = assess_validator_approval(result, **kwargs)
+    assert assessment.identity_matches
+    assert assessment.tree_matches
+    assert assessment.approved_verdict
+    assert assessment.required_criteria_covered
+    assert assessment.required_checks_passed
+    assert assessment.evidence_refs_exist
+    assert assessment.no_blocking_findings
+    assert assessment.approval_ready
+
+    assert not assess_validator_approval(
+        result,
+        **{**kwargs, "required_criterion_ids": set()},
+    ).required_criteria_covered
+    assert not assess_validator_approval(
+        result,
+        **{**kwargs, "required_check_ids": {"integration"}},
+    ).required_checks_passed
+    failed_check = check.model_copy(update={"exit_code": 1})
+    assert not assess_validator_approval(
+        result,
+        **{**kwargs, "verified_checks": {"unit": failed_check}},
+    ).required_checks_passed
+    assert not assess_validator_approval(
+        result,
+        **{**kwargs, "available_evidence_refs": set()},
+    ).evidence_refs_exist
+    assert not assess_validator_approval(
+        result,
+        **{**kwargs, "execution_id": "other"},
+    ).identity_matches
+    assert not assess_validator_approval(
+        result,
+        **{**kwargs, "current_tree_sha": "f" * 40},
+    ).tree_matches
+    incomplete = result.model_copy(update={"verdict": ValidatorVerdict.INCOMPLETE})
+    assert not assess_validator_approval(incomplete, **kwargs).approved_verdict
 
 
 def test_authorized_command_runner_is_exact_bounded_and_shell_free(tmp_path: Path) -> None:
@@ -590,17 +771,119 @@ def test_validator_cannot_widen_exact_evidence_paths_with_a_directory() -> None:
     before = WorktreeSnapshot(
         head_sha="a" * 40,
         tree_sha="b" * 40,
-        entries={"tests/test_a.py": ("100644", "c" * 40)},
+        entries={"tests/test_a.py": ("100644", "blob", "c" * 40)},
         changed_paths=frozenset({"tests/test_a.py"}),
     )
     after = WorktreeSnapshot(
         head_sha="a" * 40,
         tree_sha="d" * 40,
         entries={
-            "tests/test_a.py": ("100644", "c" * 40),
-            "tests/unauthorized.py": ("100644", "e" * 40),
+            "tests/test_a.py": ("100644", "blob", "c" * 40),
+            "tests/unauthorized.py": ("100644", "blob", "e" * 40),
         },
         changed_paths=frozenset({"tests/test_a.py", "tests/unauthorized.py"}),
     )
     with pytest.raises(ValidatorScopeError, match="outside its authorized scope"):
         compare_validator_scope(before, after, authorized_evidence_paths=frozenset({"tests"}))
+
+
+def _git_repo_with_files(path: Path, files: dict[str, str]) -> GitService:
+    path.mkdir()
+    _git(path, "init", "-b", "work")
+    _git(path, "config", "user.name", "Agent Studio Test")
+    _git(path, "config", "user.email", "test@example.invalid")
+    for relative, content in files.items():
+        target = path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    _git(path, "add", ".")
+    _git(path, "commit", "-m", "base")
+    return GitService()
+
+
+def test_validator_detects_deletion_of_previously_intact_production(tmp_path: Path) -> None:
+    repo = tmp_path / "delete-intact"
+    git = _git_repo_with_files(repo, {"app.py": "value = 1\n"})
+    before = snapshot_worktree(git, repo)
+    (repo / "app.py").unlink()
+    after = snapshot_worktree(git, repo)
+    assert "app.py" in before.entries
+    assert "app.py" not in after.entries
+    with pytest.raises(ValidatorScopeError, match="outside its authorized scope"):
+        compare_validator_scope(
+            before, after, authorized_evidence_paths=frozenset({"tests/test_app.py"})
+        )
+
+
+@pytest.mark.parametrize("restored_content", ["value = 1\n", "value = 2\n"])
+def test_validator_cannot_restore_or_modify_implementer_deletion(
+    tmp_path: Path, restored_content: str
+) -> None:
+    repo = tmp_path / "restore-deleted"
+    git = _git_repo_with_files(repo, {"app.py": "value = 1\n"})
+    (repo / "app.py").unlink()
+    implementer_snapshot = snapshot_worktree(git, repo)
+    assert "app.py" not in implementer_snapshot.entries
+    (repo / "app.py").write_text(restored_content)
+    validator_snapshot = snapshot_worktree(git, repo)
+    with pytest.raises(ValidatorScopeError, match="outside its authorized scope"):
+        compare_validator_scope(
+            implementer_snapshot,
+            validator_snapshot,
+            authorized_evidence_paths=frozenset({"tests/test_app.py"}),
+        )
+
+
+def test_validator_test_only_edit_is_allowed_but_orchestrator_write_is_not(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "role-scope"
+    git = _git_repo_with_files(repo, {"app.py": "value = 1\n"})
+    before = snapshot_worktree(git, repo)
+    (repo / "tests").mkdir()
+    (repo / "tests/test_app.py").write_text("def test_value(): assert True\n")
+    after = snapshot_worktree(git, repo)
+    allowed = compare_validator_scope(
+        before, after, authorized_evidence_paths=frozenset({"tests/test_app.py"})
+    )
+    assert allowed["changed_paths"] == ["tests/test_app.py"]
+    with pytest.raises(ValidatorScopeError, match="Orchestrator changed"):
+        compare_role_scope("orchestrator", before, after, authorized_paths=frozenset())
+
+
+@pytest.mark.parametrize("change", ["mode", "type", "rename"])
+def test_role_scope_detects_mode_type_and_rename_changes(
+    tmp_path: Path, change: str
+) -> None:
+    repo = tmp_path / f"scope-{change}"
+    git = _git_repo_with_files(repo, {"app.py": "value = 1\n", "target.py": "value = 2\n"})
+    before = snapshot_worktree(git, repo)
+    if change == "mode":
+        (repo / "app.py").chmod(0o755)
+    elif change == "type":
+        (repo / "app.py").unlink()
+        (repo / "app.py").symlink_to("target.py")
+    else:
+        (repo / "app.py").rename(repo / "renamed.py")
+    after = snapshot_worktree(git, repo)
+    with pytest.raises(ValidatorScopeError, match="outside its authorized scope"):
+        compare_validator_scope(
+            before,
+            after,
+            authorized_evidence_paths=frozenset({"renamed.py"}),
+        )
+
+
+def test_role_scope_rejects_git_metadata_as_an_authorized_path() -> None:
+    snapshot = WorktreeSnapshot(
+        head_sha="a" * 40,
+        tree_sha="b" * 40,
+        entries={},
+        changed_paths=frozenset(),
+    )
+    with pytest.raises(ValidatorScopeError, match="unsafe path"):
+        compare_validator_scope(
+            snapshot,
+            snapshot,
+            authorized_evidence_paths=frozenset({".git/config"}),
+        )

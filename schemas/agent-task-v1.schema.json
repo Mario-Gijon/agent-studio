@@ -11,13 +11,13 @@
         "sandbox": {
           "enum": [
             "read-only",
-            "workspace-write"
+            "workspace-write",
+            "danger-full-access"
           ],
           "title": "Sandbox",
           "type": "string"
         },
         "network_access": {
-          "const": false,
           "default": false,
           "title": "Network Access",
           "type": "boolean"
@@ -34,6 +34,21 @@
           "const": false,
           "default": false,
           "title": "Allow Publish",
+          "type": "boolean"
+        },
+        "explicit_full_access_authorization": {
+          "default": false,
+          "title": "Explicit Full Access Authorization",
+          "type": "boolean"
+        },
+        "explicit_network_authorization": {
+          "default": false,
+          "title": "Explicit Network Authorization",
+          "type": "boolean"
+        },
+        "explicit_roots_authorization": {
+          "default": false,
+          "title": "Explicit Roots Authorization",
           "type": "boolean"
         }
       },
@@ -67,7 +82,7 @@
       "type": "string"
     },
     "milestone_id": {
-      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
       "title": "Milestone Id",
       "type": "string"
     },

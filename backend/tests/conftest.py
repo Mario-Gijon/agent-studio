@@ -124,6 +124,21 @@ async def main():
                 "turns": [],
             }
             threads[thread_id] = thread
+            sandbox_type = {
+                "read-only": "readOnly",
+                "workspace-write": "workspaceWrite",
+                "danger-full-access": "dangerFullAccess",
+            }[params.get("sandbox", "workspace-write")]
+            sandbox_config = params.get("config", {}).get("sandbox_workspace_write", {})
+            sandbox = (
+                {
+                    "type": sandbox_type,
+                    "writableRoots": sandbox_config.get("writable_roots", []),
+                    "networkAccess": sandbox_config.get("network_access", False),
+                }
+                if sandbox_type != "dangerFullAccess"
+                else {"type": sandbox_type}
+            )
             await write({
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -135,11 +150,7 @@ async def main():
                     "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots", []),
                     "serviceTier": "default",
                     "approvalPolicy": params.get("approvalPolicy"),
-                    "sandbox": {
-                        "type": "workspaceWrite",
-                        "writableRoots": [cwd],
-                        "networkAccess": False,
-                    },
+                    "sandbox": sandbox,
                 },
             })
         elif method == "thread/read":
