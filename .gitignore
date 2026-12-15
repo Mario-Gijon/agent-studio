@@ -1,0 +1,27 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# JavaScript
+node_modules/
+dist/
+coverage/
+.vite/
+
+# Local secrets and runtime state
+.env
+.env.*
+!.env.example
+*.log
+.agent-studio-local/
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
