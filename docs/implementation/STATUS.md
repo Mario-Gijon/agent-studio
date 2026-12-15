@@ -2,7 +2,7 @@
 
 **Hito actual:** AS.02 — Proyectos, planificación y Git
 
-**Estado:** corrección de concurrencia de AS.01.1 implementada en `c125694` y validada. AS.01 aceptado como infraestructura supervisada. AS.02 implementado y validado localmente; pendiente revisión externa. No avanzar a AS.03.
+**Estado:** AS.01 cerrado como infraestructura supervisada tras `c125694`. AS.02 y el ajuste AS.02.1 implementados y validados localmente; revisión externa pendiente. No avanzar a AS.03.
 
 **Rama:** `feat/agent-studio-mvp`
 
@@ -31,7 +31,7 @@
 - Persistencia local versionada en XDG para registro de proyectos, settings, snapshots y operaciones objetivas. Sin base de datos ni almacenamiento dentro de este checkout.
 - Importador v1 con esquema estricto, SafeLoader acotado, validación DAG/rutas/referencias/razonamiento, límites ZIP/carpeta y snapshots con hash. Los ejemplos mínimo/completo y el plan aprobado original validan sin migrar ni cambiar la planificación.
 - API mutadora con Origin de UI y token local CSRF. Propuesta, autorización y worktree son fases distintas; se comprueban de nuevo proyecto, plan/hash, SHA, rama, remoto y destino antes de crear.
-- Git consulta ramas y status sin fetch; worktree dedicado preserva el checkout habitual. Checkpoint y push son operaciones explícitas y por huella; divergencia bloquea. Recuperación crea rama o hace revert no destructivo con abort ante conflicto.
-- Pruebas automatizadas: 72 backend; `./scripts/check.sh` pasó (Ruff, typecheck, oxlint, build y diff check). Lecturas diagnósticas reales de transporte, autenticación ChatGPT, modelo y disponibilidad de cuotas pasaron en un proceso temporal de loopback, sin exponer valores ni iniciar inferencia.
+- Git consulta ramas y status sin fetch; worktree dedicado preserva el checkout habitual. Checkpoint autoriza árbol exacto, incluidos borrados; push exige SHA base/checkpoint/recovery registrado y bloquea efectos remotos adicionales. Revert clasifica el estado y bloquea mutaciones si requiere recuperación.
+- AS.02.1 añade regresiones temporales de Git; `./scripts/check.sh` pasa con 88 pruebas backend, Ruff, TypeScript, oxlint, build y `git diff --check`. No hubo inferencia real. Los resultados completos están en `docs/implementation/AS.02.1.md`.
 - Límites principales: no hay fetch autorizado, motor de ejecuciones, recuperación definitiva AS.05 ni UI final; el filtro de secretos es heurístico y no una garantía.
-- Ver evidencia, criterios y comandos en `docs/implementation/AS.02.md`; esquema/ejemplos/límites en `docs/implementation/PLAN_FORMAT_V1.md`.
+- Ver evidencia, criterios y comandos en `docs/implementation/AS.02.md` y `docs/implementation/AS.02.1.md`; esquema/ejemplos/límites en `docs/implementation/PLAN_FORMAT_V1.md`.

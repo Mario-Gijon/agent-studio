@@ -102,3 +102,23 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 
 - AS.02 registra automáticamente identidades, plan/hash, tiempos, repo/worktree, ramas, SHAs, checkpoints, recovery y resultados de push. Evita documentación derivable de Git o scripts.
 - AS.03 implementa perfiles/roles y handoffs; AS.04 presupuesto y límites; AS.05 supervisor, persistencia definitiva y recuperación; AS.06 UI final. AS.07 streaming y AS.08 continuidad/contexto se mantienen posteriores. No se implementa autonomía ni motores locales.
+
+## AS02.1-D17 — Checkpoint ligado al árbol Git exacto
+
+- La autorización del checkpoint registra el tree SHA producido por Git desde un índice temporal basado en el HEAD revisado y una lista literal de rutas. Esto incluye modo Git, borrados rastreados y las conversiones de limpieza/normalización configuradas por Git.
+- El commit se crea desde ese tree SHA con el padre esperado y una actualización CAS de HEAD. El índice real queda bloqueado mientras dura la operación y solo se reemplaza tras verificar commit, árbol, padre y rutas. Una discrepancia no crea registro de checkpoint y requiere reconciliación.
+- Los filtros de limpieza configurados por el repositorio pueden ejecutarse en preview y staging; si su salida cambia, se bloquea. El hash acredita el árbol, no aprobación del Validator; AS.05 conserva esa responsabilidad.
+
+## AS02.1-D18 — Protección vigente y resultados de recuperación
+
+- `main` y `master` son siempre ramas protegidas; la configuración puede añadir ramas. Las mutaciones críticas mantienen bloqueada la política de settings y la revalidan inmediatamente antes de operar.
+- Revert se evalúa con estado del HEAD, `REVERT_HEAD`, índice no fusionado y status limpio. No se infiere su resultado por texto de error. `abort_failed` y `ambiguous` se registran como recuperación requerida y bloquean más mutaciones del worktree, aunque la inspección sigue disponible.
+
+## AS02.1-D19 — Publicación limitada a resultados registrados
+
+- Push solo acepta el HEAD del worktree cuando coincide con la base autorizada, checkpoint propio con tree SHA verificado o resultado de revert propio con SHA de árbol registrado. Commits externos/no reconciliados bloquean publicación; checkpoint no equivale a aprobación técnica.
+- La publicación usa un único refspec de la rama autorizada, sin mirror, tags automáticos, submodule recursion, firma ni pre-push hook. Push-options y receive-pack personalizado se rechazan. Configuración de remoto y tip remoto se vuelven a verificar.
+
+## AS02.1-D20 — Compatibilidad del registro existente
+
+- Las entradas antiguas de checkpoint siguen siendo legibles, pero sin tree SHA no califican como resultado de publicación validado. Se conserva el historial sin migrar contenido y se pide una reconciliación explícita o un nuevo checkpoint.

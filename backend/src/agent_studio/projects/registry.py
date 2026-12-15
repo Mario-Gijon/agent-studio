@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,16 +77,21 @@ def validate_settings(value: Any) -> dict[str, Any]:
     path = Path(root).expanduser()
     if not path.is_absolute():
         raise ValueError("worktree root must be absolute")
-    if (
-        not isinstance(protected, list)
-        or any(not isinstance(item, str) or not item or len(item) > 255 for item in protected)
-        or len({item.casefold() for item in protected}) != len(protected)
+    if not isinstance(protected, list) or any(
+        not isinstance(item, str) or not item or len(item) > 255 for item in protected
     ):
         raise ValueError("invalid protected branch list")
+    normalized_protected = ["main", "master"]
+    seen = {"main", "master"}
+    for branch in protected:
+        folded = branch.casefold()
+        if folded not in seen:
+            normalized_protected.append(branch)
+            seen.add(folded)
     return {
         "schema_version": 1,
         "worktree_root": str(path.resolve(strict=False)),
-        "protected_branches": list(protected),
+        "protected_branches": normalized_protected,
     }
 
 
@@ -308,6 +315,7 @@ class ProjectRegistry:
 
 class SettingsService:
     def __init__(self, path: Path | None = None) -> None:
+        self._policy_lock = threading.RLock()
         self.store = AtomicJsonStore(
             path or config_home() / "agent-studio" / "settings.json",
             default_factory=default_settings,
@@ -316,6 +324,12 @@ class SettingsService:
 
     def get(self) -> dict[str, Any]:
         return self.store.read()
+
+    @contextmanager
+    def policy_guard(self):
+        """Keep API policy updates from racing an authorized Git mutation."""
+        with self._policy_lock:
+            yield
 
     def update(
         self,
@@ -338,10 +352,11 @@ class SettingsService:
                 updated["protected_branches"] = protected_branches
             return updated
 
-        try:
-            return self.store.update(mutate)
-        except (ValueError, StorageError, TypeError) as exc:
-            raise ProjectError("Project settings are invalid or could not be saved") from exc
+        with self._policy_lock:
+            try:
+                return self.store.update(mutate)
+            except (ValueError, StorageError, TypeError) as exc:
+                raise ProjectError("Project settings are invalid or could not be saved") from exc
 
 
 def _record(value: dict[str, Any]) -> ProjectRecord:

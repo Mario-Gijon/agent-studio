@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +20,15 @@ from urllib.parse import urlsplit, urlunsplit
 
 class GitOperationError(RuntimeError):
     """Git operation failed; the original stderr is intentionally not exposed."""
+
+
+class GitRevertError(GitOperationError):
+    """A revert failed with an explicitly reconciled or ambiguous outcome."""
+
+    def __init__(self, outcome: str, *, recovery_required: bool) -> None:
+        self.outcome = outcome
+        self.recovery_required = recovery_required
+        super().__init__(f"Revert outcome: {outcome}")
 
 
 @dataclass(frozen=True)
@@ -35,6 +48,7 @@ class GitRunner:
         check: bool = True,
         disable_hooks: bool = True,
         max_stdout_bytes: int = 32 * 1024 * 1024,
+        index_file: Path | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         if timeout <= 0 or timeout > 120:
             raise ValueError("Git timeout must be between 0 and 120 seconds")
@@ -59,6 +73,8 @@ class GitRunner:
             "GIT_CONFIG_COUNT",
         ):
             environment.pop(key, None)
+        if index_file is not None:
+            environment["GIT_INDEX_FILE"] = str(index_file)
         try:
             process = subprocess.Popen(
                 command,
@@ -364,6 +380,82 @@ class GitService:
             args.extend((str(path), branch))
         self.runner.run(identity.checkout_root, *args, timeout=60)
 
+    def checkpoint_tree_preview(
+        self, worktree: Path, files: list[str], *, expected_head_sha: str
+    ) -> str:
+        current_head = _decode(
+            self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
+        ).strip()
+        if current_head != expected_head_sha:
+            raise GitOperationError("Checkpoint base changed after its preview")
+        with self._temporary_index(worktree) as index_file:
+            return self._stage_selected_tree(worktree, index_file, files, expected_head_sha)
+
+    def tracked_file_at(self, worktree: Path, tree_sha: str, relative_path: str) -> dict[str, str]:
+        result = self.runner.run(
+            worktree,
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            tree_sha,
+            "--",
+            f":(literal){relative_path}",
+        )
+        entries = []
+        for record in result.stdout.split(b"\0"):
+            if not record:
+                continue
+            metadata, separator, raw_path = record.partition(b"\t")
+            if not separator:
+                raise GitOperationError("Git returned an invalid tree entry")
+            mode, object_type, object_id = metadata.decode("ascii").split(" ", 2)
+            if _decode(raw_path) == relative_path:
+                entries.append({"mode": mode, "type": object_type, "oid": object_id})
+        if len(entries) != 1:
+            raise GitOperationError("Deleted checkpoint path is not a unique tracked file")
+        entry = entries[0]
+        if (
+            entry["type"] != "blob"
+            or entry["mode"] not in {"100644", "100755"}
+            or not re.fullmatch(r"[0-9a-f]{40,64}", entry["oid"])
+        ):
+            raise GitOperationError("Deleted checkpoint path is not a regular tracked file")
+        return entry
+
+    def read_blob(self, worktree: Path, object_id: str) -> bytes:
+        size = self.runner.run(worktree, "cat-file", "-s", object_id)
+        try:
+            size_bytes = int(_decode(size.stdout).strip())
+        except ValueError as exc:
+            raise GitOperationError("Git returned an invalid blob size") from exc
+        if size_bytes < 0 or size_bytes > 50 * 1024 * 1024:
+            raise GitOperationError("Tracked checkpoint file exceeds the supported size limit")
+        result = self.runner.run(
+            worktree,
+            "cat-file",
+            "blob",
+            object_id,
+            max_stdout_bytes=50 * 1024 * 1024,
+        )
+        if len(result.stdout) != size_bytes:
+            raise GitOperationError("Git returned a truncated tracked file")
+        return result.stdout
+
+    def tree_sha(self, worktree: Path, commit_sha: str) -> str:
+        value = _decode(
+            self.runner.run(
+                worktree,
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                f"{commit_sha}^{{tree}}",
+            ).stdout
+        ).strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", value):
+            raise GitOperationError("Git returned an invalid commit tree id")
+        return value
+
     def stage_and_commit(
         self,
         worktree: Path,
@@ -371,6 +463,7 @@ class GitService:
         message: str,
         *,
         expected_head_sha: str,
+        expected_tree_sha: str,
     ) -> str:
         if not files:
             raise GitOperationError("Checkpoint requires at least one authorized file")
@@ -381,20 +474,165 @@ class GitService:
             or "\x00" in message
         ):
             raise GitOperationError("Checkpoint message is invalid")
-        current_head = _decode(
-            self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
-        ).strip()
-        if current_head != expected_head_sha:
-            raise GitOperationError("Checkpoint base changed after its preview")
-        existing_index = self.runner.run(worktree, "diff", "--cached", "--quiet", check=False)
-        if existing_index.returncode != 0:
-            raise GitOperationError("Checkpoint refuses to include previously staged changes")
+        if not re.fullmatch(r"[0-9a-f]{40,64}", expected_tree_sha):
+            raise GitOperationError("Checkpoint tree authorization is invalid")
+        index_path = self._git_index_path(worktree)
+        index_lock = index_path.with_name(f"{index_path.name}.lock")
+        try:
+            lock_fd = os.open(
+                index_lock,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError as exc:
+            raise GitOperationError("Git index is locked or unavailable") from exc
+        lock_owned = True
+        try:
+            existing_index = self.runner.run(worktree, "diff", "--cached", "--quiet", check=False)
+            if existing_index.returncode != 0:
+                raise GitOperationError("Checkpoint refuses to include previously staged changes")
+            current_head = _decode(
+                self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
+            ).strip()
+            if current_head != expected_head_sha:
+                raise GitOperationError("Checkpoint base changed after its preview")
+
+            with self._temporary_index(worktree) as alternate_index:
+                staged_tree = self._stage_selected_tree(
+                    worktree, alternate_index, files, expected_head_sha
+                )
+                if staged_tree != expected_tree_sha:
+                    raise GitOperationError(
+                        "Staged Git tree differs from the authorized checkpoint tree"
+                    )
+                tree_before_commit = _decode(
+                    self.runner.run(worktree, "write-tree", index_file=alternate_index).stdout
+                ).strip()
+                if tree_before_commit != expected_tree_sha:
+                    raise GitOperationError("Checkpoint index changed before commit")
+                current_head = _decode(
+                    self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
+                ).strip()
+                if current_head != expected_head_sha:
+                    raise GitOperationError("Checkpoint base changed before commit")
+                created = self.runner.run(
+                    worktree,
+                    "commit-tree",
+                    expected_tree_sha,
+                    "-p",
+                    expected_head_sha,
+                    "-m",
+                    message,
+                    timeout=60,
+                )
+                created_sha = _decode(created.stdout).strip()
+                if not re.fullmatch(r"[0-9a-f]{40,64}", created_sha):
+                    raise GitOperationError("Git returned an invalid checkpoint commit id")
+                ref_update_error: GitOperationError | None = None
+                try:
+                    updated = self.runner.run(
+                        worktree,
+                        "update-ref",
+                        "-m",
+                        "Agent Studio checkpoint",
+                        "HEAD",
+                        created_sha,
+                        expected_head_sha,
+                        timeout=30,
+                        check=False,
+                    )
+                    if updated.returncode != 0:
+                        ref_update_error = GitOperationError(
+                            "Git checkpoint reference update returned a failure status"
+                        )
+                except GitOperationError as exc:
+                    ref_update_error = exc
+                try:
+                    head_after = _decode(
+                        self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
+                    ).strip()
+                except GitOperationError as exc:
+                    raise GitOperationError(
+                        "Checkpoint reference update could not be reconciled"
+                    ) from (ref_update_error or exc)
+                if head_after == expected_head_sha:
+                    if ref_update_error is not None:
+                        raise GitOperationError(
+                            "Checkpoint reference update did not complete"
+                        ) from ref_update_error
+                    raise GitOperationError(
+                        "Git reported success without creating a checkpoint commit"
+                    )
+                if head_after != created_sha:
+                    raise GitOperationError(
+                        "Checkpoint reference changed unexpectedly; worktree was preserved"
+                    )
+                tree_after = _decode(
+                    self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{tree}").stdout
+                ).strip()
+                parents = _decode(
+                    self.runner.run(worktree, "show", "-s", "--format=%P", "HEAD").stdout
+                ).strip()
+                committed_paths = self.runner.run(
+                    worktree,
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    expected_head_sha,
+                    "HEAD",
+                    check=False,
+                )
+                committed_message = self.runner.run(
+                    worktree, "log", "-1", "--format=%B", check=False
+                )
+                actual_paths = {
+                    _decode(item) for item in committed_paths.stdout.split(b"\0") if item
+                }
+                actual_message = _decode(committed_message.stdout).rstrip("\n")
+                if (
+                    tree_after != expected_tree_sha
+                    or parents != expected_head_sha
+                    or committed_paths.returncode != 0
+                    or actual_paths != set(files)
+                    or committed_message.returncode != 0
+                    or actual_message != message
+                ):
+                    raise GitOperationError(
+                        "Checkpoint commit tree could not be verified; worktree was preserved"
+                    )
+                index_tree_after = _decode(
+                    self.runner.run(worktree, "write-tree", index_file=alternate_index).stdout
+                ).strip()
+                if index_tree_after != expected_tree_sha:
+                    raise GitOperationError(
+                        "Checkpoint index changed during commit; result requires reconciliation"
+                    )
+                self._install_committed_index(alternate_index, index_path, lock_fd)
+                lock_owned = False
+                return head_after
+        except OSError as exc:
+            raise GitOperationError("Checkpoint index could not be reconciled") from exc
+        finally:
+            os.close(lock_fd)
+            if lock_owned:
+                try:
+                    index_lock.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _stage_selected_tree(
+        self, worktree: Path, index_file: Path, files: list[str], expected_head_sha: str
+    ) -> str:
+        self.runner.run(worktree, "read-tree", expected_head_sha, index_file=index_file)
         self.runner.run(
             worktree,
             "add",
             "--",
             *(f":(literal){path}" for path in files),
             timeout=30,
+            index_file=index_file,
         )
         staged = self.runner.run(
             worktree,
@@ -403,90 +641,111 @@ class GitService:
             "--name-only",
             "-z",
             "--no-renames",
+            index_file=index_file,
         ).stdout
         staged_paths = {_decode(item) for item in staged.split(b"\0") if item}
         if not staged_paths or staged_paths != set(files):
             raise GitOperationError("Staged files exceed the authorized checkpoint set")
-        current_head_after_stage = _decode(
+        return _decode(
+            self.runner.run(worktree, "write-tree", index_file=index_file).stdout
+        ).strip()
+
+    def _git_index_path(self, worktree: Path) -> Path:
+        value = _decode(
+            self.runner.run(
+                worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"
+            ).stdout
+        ).strip()
+        path = Path(value)
+        if not path.is_absolute():
+            raise GitOperationError("Git index path is not absolute")
+        return path
+
+    @contextmanager
+    def _temporary_index(self, worktree: Path):
+        git_dir = Path(
+            _decode(self.runner.run(worktree, "rev-parse", "--absolute-git-dir").stdout).strip()
+        )
+        try:
+            fd, raw_path = tempfile.mkstemp(prefix=".agent-studio-index-", dir=git_dir)
+            os.close(fd)
+            path = Path(raw_path)
+            path.unlink()
+        except OSError as exc:
+            raise GitOperationError("Temporary checkpoint index is unavailable") from exc
+        try:
+            yield path
+        finally:
+            for candidate in (path, path.with_name(f"{path.name}.lock")):
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _install_committed_index(self, source: Path, destination: Path, lock_fd: int) -> None:
+        info = source.stat()
+        if not 0 < info.st_size <= 64 * 1024 * 1024:
+            raise GitOperationError("Verified checkpoint index exceeds the supported size")
+        os.ftruncate(lock_fd, 0)
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        with source.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(lock_fd, view)
+                    view = view[written:]
+        os.fsync(lock_fd)
+        lock_path = destination.with_name(f"{destination.name}.lock")
+        os.replace(lock_path, destination)
+        directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def push_normal(
+        self,
+        worktree: Path,
+        remote: str,
+        branch: str,
+        sha: str,
+        *,
+        expected_remote_sha: str | None,
+        expected_configuration_sha256: str,
+    ) -> str:
+        self.validate_branch_name(worktree, branch)
+        current_branch = self.runner.run(
+            worktree, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
+        )
+        current_head = _decode(
             self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
         ).strip()
-        if current_head_after_stage != expected_head_sha:
-            raise GitOperationError("Checkpoint base changed before commit")
-        commit_error: GitOperationError | None = None
-        try:
-            result = self.runner.run(
-                worktree,
-                "commit",
-                "--no-verify",
-                "--no-gpg-sign",
-                "-m",
-                message,
-                timeout=60,
-                check=False,
-            )
-            if result.returncode != 0:
-                commit_error = GitOperationError("Git commit returned a failure status")
-        except GitOperationError as exc:
-            commit_error = exc
-        try:
-            head_after = _decode(
-                self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
-            ).strip()
-        except GitOperationError as exc:
-            raise GitOperationError("Checkpoint outcome could not be reconciled") from exc
-        if head_after == expected_head_sha:
-            if commit_error is not None:
-                raise GitOperationError("Checkpoint commit did not complete") from commit_error
-            raise GitOperationError("Git reported success without creating a checkpoint commit")
-        if not re.fullmatch(r"[0-9a-f]{40,64}", head_after):
-            raise GitOperationError("Git returned an invalid checkpoint commit id")
-        parent = self.runner.run(
-            worktree,
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            "HEAD^",
-            check=False,
+        if current_branch.returncode != 0 or _decode(current_branch.stdout).strip() != branch:
+            raise GitOperationError("Push target is not the selected worktree branch")
+        if current_head != sha:
+            raise GitOperationError("Push target SHA is not the current worktree HEAD")
+        remote_config = next(
+            (item for item in self._remotes(worktree) if item["name"] == remote), None
         )
-        committed_paths = self.runner.run(
-            worktree,
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "HEAD^",
-            "HEAD",
-            check=False,
-        )
-        committed_message = self.runner.run(
-            worktree,
-            "log",
-            "-1",
-            "--format=%B",
-            check=False,
-        )
-        actual_paths = {_decode(item) for item in committed_paths.stdout.split(b"\0") if item}
-        actual_message = _decode(committed_message.stdout).rstrip("\n")
-        if (
-            parent.returncode != 0
-            or _decode(parent.stdout).strip() != expected_head_sha
-            or committed_paths.returncode != 0
-            or actual_paths != set(files)
-            or committed_message.returncode != 0
-            or actual_message != message
-        ):
-            raise GitOperationError(
-                "Checkpoint commit outcome is ambiguous; worktree was preserved"
-            )
-        return head_after
-
-    def push_normal(self, worktree: Path, remote: str, branch: str, sha: str) -> str:
+        if remote_config is None:
+            raise GitOperationError("Selected remote is not configured in this repository")
+        if not remote_config["push_compatible"]:
+            raise GitOperationError("Selected remote has unsupported push side effects")
+        if remote_config["configuration_sha256"] != expected_configuration_sha256:
+            raise GitOperationError("Selected remote push configuration changed after preview")
+        current_remote = self.remote_state(worktree, remote, branch, push=True)
+        if current_remote != expected_remote_sha:
+            raise GitOperationError("Selected remote branch changed after push preview")
         push_error: GitOperationError | None = None
         try:
             result = self.runner.run(
                 worktree,
                 "push",
+                "--no-mirror",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--no-signed",
+                "--no-verify",
                 "--",
                 remote,
                 f"{sha}:refs/heads/{branch}",
@@ -539,15 +798,92 @@ class GitService:
         ).stdout
         if status:
             raise GitOperationError("Recovery requires a clean managed worktree")
-        result = self.runner.run(worktree, "revert", "--no-edit", sha, timeout=60, check=False)
-        if result.returncode != 0:
-            aborted = self.runner.run(worktree, "revert", "--abort", timeout=30, check=False)
-            if aborted.returncode != 0:
-                raise GitOperationError("Revert conflicted and could not be safely aborted")
-            raise GitOperationError("Revert conflicted; operation was aborted without resolution")
-        return _decode(
+        before_head = _decode(
             self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
         ).strip()
+        command_failed = False
+        try:
+            result = self.runner.run(worktree, "revert", "--no-edit", sha, timeout=60, check=False)
+            command_failed = result.returncode != 0
+        except GitOperationError:
+            command_failed = True
+
+        try:
+            after_head = _decode(
+                self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
+            ).strip()
+            active = self._revert_active(worktree)
+            status_after = self.runner.run(
+                worktree,
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ).stdout
+        except GitOperationError as exc:
+            raise GitRevertError("ambiguous", recovery_required=True) from exc
+
+        if not command_failed:
+            try:
+                parents = _decode(
+                    self.runner.run(worktree, "show", "-s", "--format=%P", "HEAD").stdout
+                ).strip()
+            except GitOperationError as exc:
+                raise GitRevertError("ambiguous", recovery_required=True) from exc
+            if (
+                after_head != before_head
+                and parents == before_head
+                and not active
+                and not status_after
+            ):
+                return after_head
+            raise GitRevertError("ambiguous", recovery_required=True)
+
+        if not active:
+            if after_head == before_head and not status_after:
+                raise GitRevertError("failed", recovery_required=False)
+            raise GitRevertError("ambiguous", recovery_required=True)
+
+        try:
+            self.runner.run(worktree, "revert", "--abort", timeout=30, check=False)
+            after_abort_head = _decode(
+                self.runner.run(worktree, "rev-parse", "--verify", "HEAD^{commit}").stdout
+            ).strip()
+            active_after_abort = self._revert_active(worktree)
+            status_after_abort = self.runner.run(
+                worktree,
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ).stdout
+        except GitOperationError as exc:
+            raise GitRevertError("ambiguous", recovery_required=True) from exc
+        if after_abort_head == before_head and not active_after_abort and not status_after_abort:
+            raise GitRevertError("conflict_aborted", recovery_required=False)
+        if active_after_abort:
+            raise GitRevertError("abort_failed", recovery_required=True)
+        raise GitRevertError("ambiguous", recovery_required=True)
+
+    def _revert_active(self, worktree: Path) -> bool:
+        marker_value = _decode(
+            self.runner.run(worktree, "rev-parse", "--git-path", "REVERT_HEAD").stdout
+        ).strip()
+        marker = Path(marker_value)
+        if not marker.is_absolute():
+            marker = worktree / marker
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise GitOperationError("Git revert marker is not a regular file")
+            return True
+        unmerged = self.runner.run(worktree, "ls-files", "--unmerged", "-z").stdout
+        return bool(unmerged)
 
     def _refs(self, root: Path, prefix: str) -> list[str]:
         result = self.runner.run(root, "for-each-ref", "--format=%(refname:short)", prefix)
@@ -561,17 +897,63 @@ class GitService:
         for name in sorted(names):
             urls = self._remote_urls(root, name)
             push_urls = self._remote_urls(root, name, push=True)
+            push_policy = self.push_policy(root, name)
+            configuration = {
+                "fetch_urls": urls,
+                "push_urls": push_urls,
+                "push_policy_sha256": push_policy["configuration_sha256"],
+            }
             result.append(
                 {
                     "name": name,
                     "urls": [_safe_display_remote_url(url) for url in urls],
                     "push_urls": [_safe_display_remote_url(url) for url in push_urls],
+                    "push_compatible": push_policy["compatible"],
+                    "mirror_enabled": push_policy["mirror_enabled"],
+                    "push_options_configured": push_policy["push_options_configured"],
+                    "custom_receive_pack": push_policy["custom_receive_pack"],
                     "configuration_sha256": hashlib.sha256(
-                        ("\0".join(urls) + "\0push\0" + "\0".join(push_urls)).encode("utf-8")
+                        json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
                     ).hexdigest(),
                 }
             )
         return result
+
+    def push_policy(self, root: Path, remote: str) -> dict[str, Any]:
+        remote_prefix = f"remote.{remote}."
+        mirror_values = self._config_values(root, f"{remote_prefix}mirror")
+        mirror_enabled = _config_bool(mirror_values, default=False)
+        remote_push_options = self._config_values(root, f"{remote_prefix}pushoption")
+        receive_pack = self._config_values(root, f"{remote_prefix}receivepack")
+        global_push_options = self._config_values(root, "push.pushoption")
+        remote_push_refspecs = self._config_values(root, f"{remote_prefix}push")
+        follow_tags = self._config_values(root, "push.followtags")
+        recurse_submodules = self._config_values(root, "push.recursesubmodules")
+        policy_data = {
+            "mirror": mirror_values,
+            "remote_push_options": remote_push_options,
+            "remote_receive_pack": receive_pack,
+            "global_push_options": global_push_options,
+            "remote_push_refspecs": remote_push_refspecs,
+            "push_follow_tags": follow_tags,
+            "push_recurse_submodules": recurse_submodules,
+        }
+        push_options_configured = bool(remote_push_options or global_push_options)
+        return {
+            "compatible": not mirror_enabled and not push_options_configured and not receive_pack,
+            "mirror_enabled": mirror_enabled,
+            "push_options_configured": push_options_configured,
+            "custom_receive_pack": bool(receive_pack),
+            "configuration_sha256": hashlib.sha256(
+                json.dumps(policy_data, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+        }
+
+    def _config_values(self, root: Path, key: str) -> list[str]:
+        result = self.runner.run(root, "config", "--null", "--get-all", key, check=False)
+        if result.returncode not in {0, 1}:
+            raise GitOperationError("Git push configuration could not be inspected")
+        return [_decode(value) for value in result.stdout.split(b"\0") if value]
 
     def _remote_urls(self, root: Path, remote: str, *, push: bool = False) -> list[str]:
         args = ["remote", "get-url"]
@@ -647,3 +1029,14 @@ def _validate_remote_url(value: str) -> None:
 
 def _decode(value: bytes) -> str:
     return value.decode("utf-8", errors="replace")
+
+
+def _config_bool(values: list[str], *, default: bool) -> bool:
+    if not values:
+        return default
+    truthy = {"true", "yes", "on", "1"}
+    falsy = {"false", "no", "off", "0"}
+    normalized = [value.casefold() for value in values]
+    if any(value not in truthy | falsy for value in normalized):
+        raise GitOperationError("Git push boolean configuration is invalid")
+    return normalized[-1] in truthy

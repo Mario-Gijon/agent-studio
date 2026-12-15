@@ -284,6 +284,246 @@ def test_protected_branch_is_rejected_before_authorization(tmp_path: Path) -> No
         )
 
 
+def test_authorized_worktree_rechecks_branch_protection_policy(tmp_path: Path) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    proposal = service.propose(
+        projects.list()[0].project_id,
+        plan_id,
+        base_ref="main",
+        target_branch="feat/newly-protected",
+        branch_mode="new",
+        remote=None,
+    )
+    service.authorize(proposal["preparation_id"], proposal["authorization_digest"])
+    service.settings.update(protected_branches=["release", "feat/newly-protected"])
+    with pytest.raises(PreparationError, match="Protected"):
+        service.create_worktree(proposal["preparation_id"])
+    assert not Path(proposal["worktree_path"]).exists()
+
+
+def test_current_protection_blocks_checkpoint_push_revert_and_recovery_target(
+    tmp_path: Path,
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id, remote="origin")
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("checkpoint contents\n", encoding="utf-8")
+    preview = service.checkpoint_preview(prepared["id"], ["README.md"], "checkpoint")
+    checkpoint = service.create_checkpoint(
+        prepared["id"],
+        files=["README.md"],
+        message="checkpoint",
+        authorization_digest=preview["authorization_digest"],
+    )
+    settings = service.settings.update(
+        protected_branches=["feat/managed-test", "recovery/protected"]
+    )
+    assert {"main", "master", "feat/managed-test", "recovery/protected"}.issubset(
+        set(settings["protected_branches"])
+    )
+    (worktree / "README.md").write_text("another change\n", encoding="utf-8")
+    with pytest.raises(PreparationError, match="Protected"):
+        service.checkpoint_preview(prepared["id"], ["README.md"], "blocked")
+    with pytest.raises(PreparationError, match="Protected"):
+        service.push_preview(prepared["id"])
+    with pytest.raises(PreparationError, match="Protected"):
+        service.recover_revert(prepared["id"], checkpoint["commit_sha"])
+    with pytest.raises(PreparationError, match="Protected"):
+        service.recover_new_branch(
+            prepared["id"], branch="recovery/protected", source_sha=checkpoint["commit_sha"]
+        )
+
+
+def test_checkpoint_deletion_and_rename_paths_are_explicit_and_committed_exactly(
+    tmp_path: Path,
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    (repo / "old-name.txt").write_text("old tracked contents\n", encoding="utf-8")
+    _git(repo, "add", "--", "old-name.txt")
+    _git(repo, "commit", "--no-verify", "-m", "add old path")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("modified contents\n", encoding="utf-8")
+    (worktree / "new-name.txt").write_text("replacement contents\n", encoding="utf-8")
+    (worktree / "old-name.txt").unlink()
+
+    preview = service.checkpoint_preview(
+        prepared["id"], ["README.md", "new-name.txt", "old-name.txt"], "record rename"
+    )
+    fingerprints = {item["path"]: item for item in preview["files"]}
+    assert fingerprints["README.md"]["kind"] == "file"
+    assert fingerprints["new-name.txt"]["kind"] == "file"
+    assert fingerprints["old-name.txt"]["kind"] == "deleted"
+    with pytest.raises(PreparationError, match="unchanged or staged"):
+        service.checkpoint_preview(prepared["id"], ["absent-untracked.txt"], "unauthorized")
+
+    checkpoint = service.create_checkpoint(
+        prepared["id"],
+        files=["README.md", "new-name.txt", "old-name.txt"],
+        message="record rename",
+        authorization_digest=preview["authorization_digest"],
+    )
+    assert checkpoint["tree_sha"] == service.git.tree_sha(worktree, checkpoint["commit_sha"])
+    changed = _git(
+        worktree,
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        f"{checkpoint['commit_sha']}^",
+        checkpoint["commit_sha"],
+    ).stdout.split(b"\0")
+    assert {item.decode() for item in changed if item} == {
+        "README.md",
+        "new-name.txt",
+        "old-name.txt",
+    }
+    assert not (worktree / "old-name.txt").exists()
+    assert (worktree / "new-name.txt").read_text(encoding="utf-8") == "replacement contents\n"
+
+
+def test_deleted_checkpoint_rejects_sensitive_head_content(tmp_path: Path) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    private_text = "-----BEGIN PRIVATE KEY-----\nfixture-only\n"
+    (repo / "notes.txt").write_text(private_text, encoding="utf-8")
+    _git(repo, "add", "--", "notes.txt")
+    _git(repo, "commit", "--no-verify", "-m", "add fixture file")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    (Path(prepared["worktree_path"]) / "notes.txt").unlink()
+    with pytest.raises(PreparationError, match="credential pattern"):
+        service.checkpoint_preview(prepared["id"], ["notes.txt"], "delete note")
+
+
+def test_checkpoint_tree_handles_git_text_normalization_and_executable_mode(
+    tmp_path: Path,
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    (repo / ".gitattributes").write_text("*.txt text eol=crlf\n", encoding="utf-8")
+    _git(repo, "add", "--", ".gitattributes")
+    _git(repo, "commit", "--no-verify", "-m", "configure line endings")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    worktree = Path(prepared["worktree_path"])
+    normalized = worktree / "normalized.txt"
+    normalized.write_text("first\nsecond\n", encoding="utf-8")
+    executable = worktree / "executable.sh"
+    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    executable.chmod(0o755)
+
+    preview = service.checkpoint_preview(
+        prepared["id"], ["normalized.txt", "executable.sh"], "normalized and mode"
+    )
+    normalized_mode = next(
+        item["mode"] for item in preview["files"] if item["path"] == "executable.sh"
+    )
+    assert normalized_mode == "100755"
+    checkpoint = service.create_checkpoint(
+        prepared["id"],
+        files=["normalized.txt", "executable.sh"],
+        message="normalized and mode",
+        authorization_digest=preview["authorization_digest"],
+    )
+    assert service.git.tree_sha(worktree, checkpoint["commit_sha"]) == preview["tree_sha"]
+    assert (
+        _git(worktree, "show", f"{checkpoint['commit_sha']}:normalized.txt").stdout
+        == b"first\nsecond\n"
+    )
+    assert _git(
+        worktree, "ls-tree", checkpoint["commit_sha"], "--", "executable.sh"
+    ).stdout.startswith(b"100755 blob ")
+
+
+def test_checkpoint_uses_preview_tree_if_worktree_changes_after_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    worktree = Path(prepared["worktree_path"])
+    target = worktree / "README.md"
+    target.write_text("authorized at preview\n", encoding="utf-8")
+    preview = service.checkpoint_preview(prepared["id"], ["README.md"], "authorized content")
+    runner = service.git.runner
+    original_run = runner.run
+    changed = False
+
+    def mutate_worktree_before_commit(cwd: Path, *args: str, **kwargs: Any):
+        nonlocal changed
+        if args and args[0] == "commit-tree" and not changed:
+            target.write_text("later worktree contents\n", encoding="utf-8")
+            changed = True
+        return original_run(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "run", mutate_worktree_before_commit)
+    checkpoint = service.create_checkpoint(
+        prepared["id"],
+        files=["README.md"],
+        message="authorized content",
+        authorization_digest=preview["authorization_digest"],
+    )
+    assert changed
+    assert (
+        _git(worktree, "show", f"{checkpoint['commit_sha']}:README.md").stdout
+        == b"authorized at preview\n"
+    )
+    assert target.read_text(encoding="utf-8") == "later worktree contents\n"
+    assert _git(worktree, "status", "--porcelain=v1").stdout == b" M README.md\n"
+
+
+def test_unexpected_index_change_during_checkpoint_is_ambiguous_not_approved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("authorized\n", encoding="utf-8")
+    preview = service.checkpoint_preview(prepared["id"], ["README.md"], "authorized tree")
+    runner = service.git.runner
+    original_run = runner.run
+    changed = False
+    # Reuse a local blob object under a different index path; no project file is added.
+    extra_blob_id = _git(worktree, "hash-object", "-w", "--", "README.md").stdout.decode().strip()
+    temp_index: Path | None = None
+
+    def mutate_temp_index_before_commit_tree(cwd: Path, *args: str, **kwargs: Any):
+        nonlocal changed, temp_index
+        if args and args[0] == "write-tree" and kwargs.get("index_file") is not None:
+            temp_index = kwargs["index_file"]
+        if args and args[0] == "commit-tree" and not changed:
+            assert temp_index is not None
+            update = original_run(
+                cwd,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"100644,{extra_blob_id},unapproved.txt",
+                index_file=temp_index,
+            )
+            assert update.returncode == 0
+            changed = True
+        return original_run(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "run", mutate_temp_index_before_commit_tree)
+    with pytest.raises(PreparationError, match="requires worktree inspection"):
+        service.create_checkpoint(
+            prepared["id"],
+            files=["README.md"],
+            message="authorized tree",
+            authorization_digest=preview["authorization_digest"],
+        )
+    assert changed
+    assert _git(worktree, "show", "HEAD:README.md").stdout == b"authorized\n"
+    assert _git(worktree, "cat-file", "-e", "HEAD:unapproved.txt", check=False).returncode != 0
+    assert service.operations.read()["checkpoints"] == []
+    assert service.operations.read()["events"][-1]["outcome"] == "outcome_requires_reconciliation"
+
+
 def test_authorized_proposal_becomes_stale_if_base_changes_before_worktree_creation(
     tmp_path: Path,
 ) -> None:
@@ -420,6 +660,106 @@ def test_checkpoint_push_divergence_and_recovery_use_only_owned_resources(tmp_pa
     )
 
 
+def test_push_refuses_unregistered_head_even_when_clean_and_fast_forward(tmp_path: Path) -> None:
+    repo, bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id, remote="origin")
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "external.txt").write_text("unreconciled\n", encoding="utf-8")
+    _git(worktree, "add", "--", "external.txt")
+    _git(worktree, "commit", "--no-verify", "-m", "external commit")
+    assert _git(worktree, "status", "--porcelain=v1").stdout == b""
+    with pytest.raises(PreparationError, match="not a recorded checkpoint"):
+        service.push_preview(prepared["id"])
+    assert (
+        _git(bare, "show-ref", "--verify", "refs/heads/feat/managed-test", check=False).returncode
+        != 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_key", "config_value"),
+    [
+        ("remote.origin.mirror", "true"),
+        ("remote.origin.pushOption", "unexpected-server-action"),
+        ("remote.origin.receivepack", "touch-unexpected-side-effect"),
+        ("push.pushOption", "unexpected-global-server-action"),
+    ],
+)
+def test_push_rejects_mirror_and_push_option_effects(
+    tmp_path: Path, config_key: str, config_value: str
+) -> None:
+    repo, bare, _sha = _repository(tmp_path / "repo")
+    _git(repo, "config", config_key, config_value)
+    service, projects, plan_id = _services(tmp_path, repo)
+    with pytest.raises(PreparationError, match="side effects"):
+        service.propose(
+            projects.list()[0].project_id,
+            plan_id,
+            base_ref="main",
+            target_branch="feat/effects",
+            branch_mode="new",
+            remote="origin",
+        )
+    assert (
+        _git(bare, "show-ref", "--verify", "refs/heads/feat/effects", check=False).returncode != 0
+    )
+
+
+def test_push_suppresses_follow_tags_and_submodule_recursion(tmp_path: Path) -> None:
+    repo, bare, _sha = _repository(tmp_path / "repo")
+    _git(repo, "config", "push.followTags", "true")
+    _git(repo, "config", "push.recurseSubmodules", "on-demand")
+    _git(repo, "config", "remote.origin.push", "refs/tags/*:refs/tags/*")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id, remote="origin")
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("checkpoint content\n", encoding="utf-8")
+    preview = service.checkpoint_preview(prepared["id"], ["README.md"], "checkpoint")
+    checkpoint = service.create_checkpoint(
+        prepared["id"],
+        files=["README.md"],
+        message="checkpoint",
+        authorization_digest=preview["authorization_digest"],
+    )
+    _git(worktree, "tag", "-a", "checkpoint-tag", checkpoint["commit_sha"], "-m", "test tag")
+    push_preview = service.push_preview(prepared["id"])
+    pushed = service.push(prepared["id"], push_preview["authorization_digest"])
+    assert pushed["sha"] == checkpoint["commit_sha"]
+    assert (
+        _git(bare, "show-ref", "--verify", "refs/heads/feat/managed-test")
+        .stdout.decode()
+        .split()[0]
+        == checkpoint["commit_sha"]
+    )
+    assert (
+        _git(bare, "show-ref", "--verify", "refs/tags/checkpoint-tag", check=False).returncode != 0
+    )
+
+
+def test_remote_push_configuration_change_invalidates_push_preview(tmp_path: Path) -> None:
+    repo, bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id, remote="origin")
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("checkpoint content\n", encoding="utf-8")
+    checkpoint_preview = service.checkpoint_preview(prepared["id"], ["README.md"], "checkpoint")
+    service.create_checkpoint(
+        prepared["id"],
+        files=["README.md"],
+        message="checkpoint",
+        authorization_digest=checkpoint_preview["authorization_digest"],
+    )
+    push_preview = service.push_preview(prepared["id"])
+    _git(worktree, "config", "push.followTags", "true")
+    with pytest.raises(PreparationError, match="configuration changed"):
+        service.push(prepared["id"], push_preview["authorization_digest"])
+    assert (
+        _git(bare, "show-ref", "--verify", "refs/heads/feat/managed-test", check=False).returncode
+        != 0
+    )
+
+
 def test_revert_conflict_is_aborted_and_keeps_worktree_for_recovery(tmp_path: Path) -> None:
     repo, _bare, _sha = _repository(tmp_path / "repo")
     service, projects, plan_id = _services(tmp_path, repo)
@@ -439,10 +779,116 @@ def test_revert_conflict_is_aborted_and_keeps_worktree_for_recovery(tmp_path: Pa
     _git(worktree, "commit", "--no-verify", "-m", "later conflicting change")
     head_before = _git(worktree, "rev-parse", "HEAD").stdout.decode().strip()
 
-    with pytest.raises(PreparationError, match="aborted"):
+    with pytest.raises(PreparationError, match="conflict_aborted") as error:
         service.recover_revert(preparation_id, checkpoint["commit_sha"])
+    assert error.value.outcome == "conflict_aborted"
+    assert error.value.recovery_required is False
     assert _git(worktree, "rev-parse", "HEAD").stdout.decode().strip() == head_before
     assert _git(worktree, "status", "--porcelain=v1", "-z").stdout == b""
+    recovery = service.operations.read()["recoveries"][-1]
+    assert recovery["state"] == "conflict_aborted"
+    assert recovery["recovery_required"] is False
+
+
+def test_revert_abort_failure_is_persisted_and_blocks_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    preparation_id = prepared["id"]
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("checkpoint line\n", encoding="utf-8")
+    preview = service.checkpoint_preview(preparation_id, ["README.md"], "checkpoint line")
+    checkpoint = service.create_checkpoint(
+        preparation_id,
+        files=["README.md"],
+        message="checkpoint line",
+        authorization_digest=preview["authorization_digest"],
+    )
+    (worktree / "README.md").write_text("later conflicting line\n", encoding="utf-8")
+    _git(worktree, "add", "--", "README.md")
+    _git(worktree, "commit", "--no-verify", "-m", "later conflicting change")
+    head_before = _git(worktree, "rev-parse", "HEAD").stdout.decode().strip()
+    runner = service.git.runner
+    original_run = runner.run
+
+    def fail_revert_abort(cwd: Path, *args: str, **kwargs: Any):
+        if args[:2] == ("revert", "--abort"):
+            return subprocess.CompletedProcess(args, 1, b"", b"simulated abort failure")
+        return original_run(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "run", fail_revert_abort)
+    with pytest.raises(PreparationError, match="abort_failed") as error:
+        service.recover_revert(preparation_id, checkpoint["commit_sha"])
+    assert error.value.outcome == "abort_failed"
+    assert error.value.recovery_required is True
+    record = service.operations.read()["recoveries"][-1]
+    assert record["state"] == "abort_failed"
+    assert record["recovery_required"] is True
+    prepared_state = service.get_preparation(preparation_id)
+    assert prepared_state["recovery_required"] is True
+    assert prepared_state["recoveries"][-1]["state"] == "abort_failed"
+    assert _git(worktree, "rev-parse", "HEAD").stdout.decode().strip() == head_before
+    with pytest.raises(PreparationError, match="requires recovery"):
+        service.push_preview(preparation_id)
+    assert service.git_review(preparation_id)["git"]["working_tree"]["clean"] is False
+
+
+def test_revert_reconciles_ambiguous_inspection_and_ordinary_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _bare, _sha = _repository(tmp_path / "repo")
+    service, projects, plan_id = _services(tmp_path, repo)
+    prepared = _prepare(service, projects, plan_id)
+    preparation_id = prepared["id"]
+    worktree = Path(prepared["worktree_path"])
+    (worktree / "README.md").write_text("checkpoint line\n", encoding="utf-8")
+    preview = service.checkpoint_preview(preparation_id, ["README.md"], "checkpoint line")
+    checkpoint = service.create_checkpoint(
+        preparation_id,
+        files=["README.md"],
+        message="checkpoint line",
+        authorization_digest=preview["authorization_digest"],
+    )
+    completed = service.recover_revert(preparation_id, checkpoint["commit_sha"])
+    assert completed["state"] == "completed"
+    assert completed["recovery_required"] is False
+    with pytest.raises(PreparationError, match="failed") as failed:
+        service.recover_revert(preparation_id, checkpoint["commit_sha"])
+    assert failed.value.outcome == "failed"
+    assert failed.value.recovery_required is False
+    assert service.operations.read()["recoveries"][-1]["state"] == "failed"
+
+    # A separate conflicting revert has an unreadable marker and must stay ambiguous.
+    (worktree / "README.md").write_text("second checkpoint\n", encoding="utf-8")
+    second_preview = service.checkpoint_preview(preparation_id, ["README.md"], "second checkpoint")
+    second = service.create_checkpoint(
+        preparation_id,
+        files=["README.md"],
+        message="second checkpoint",
+        authorization_digest=second_preview["authorization_digest"],
+    )
+    (worktree / "README.md").write_text("conflicting followup\n", encoding="utf-8")
+    _git(worktree, "add", "--", "README.md")
+    _git(worktree, "commit", "--no-verify", "-m", "conflicting followup")
+    runner = service.git.runner
+    original_run = runner.run
+    inspection_failed = False
+
+    def fail_revert_marker_inspection(cwd: Path, *args: str, **kwargs: Any):
+        nonlocal inspection_failed
+        if args[:3] == ("rev-parse", "--git-path", "REVERT_HEAD") and not inspection_failed:
+            inspection_failed = True
+            raise GitOperationError("simulated inability to reconcile revert state")
+        return original_run(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "run", fail_revert_marker_inspection)
+    with pytest.raises(PreparationError, match="ambiguous") as ambiguous:
+        service.recover_revert(preparation_id, second["commit_sha"])
+    assert ambiguous.value.outcome == "ambiguous"
+    assert ambiguous.value.recovery_required is True
+    assert service.operations.read()["recoveries"][-1]["state"] == "ambiguous"
 
 
 def test_checkpoint_uses_literal_pathspec_and_does_not_run_repository_hooks(

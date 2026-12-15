@@ -15,7 +15,12 @@ from typing import Any
 from uuid import uuid4
 
 from agent_studio.plans.importer import PlanSnapshotStore, ValidatedPlan
-from agent_studio.projects.git import GitOperationError, GitService, RepositoryIdentity
+from agent_studio.projects.git import (
+    GitOperationError,
+    GitRevertError,
+    GitService,
+    RepositoryIdentity,
+)
 from agent_studio.projects.registry import (
     ProjectError,
     ProjectRegistry,
@@ -26,6 +31,17 @@ from agent_studio.projects.state import OperationStore, new_event
 
 class PreparationError(RuntimeError):
     """An authorized preparation or Git operation was rejected safely."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        outcome: str | None = None,
+        recovery_required: bool = False,
+    ) -> None:
+        self.outcome = outcome
+        self.recovery_required = recovery_required
+        super().__init__(message)
 
 
 SENSITIVE_PATH_PARTS = {
@@ -134,6 +150,10 @@ class PreparationService:
             if remote not in remotes:
                 raise PreparationError("Selected remote is not configured in the project")
             remote_config = next(item for item in git_state["remotes"] if item["name"] == remote)
+            if not remote_config["push_compatible"]:
+                raise PreparationError(
+                    "Selected remote has mirror or push-option side effects configured"
+                )
             remote_urls = {
                 "fetch": remote_config["urls"],
                 "push": remote_config["push_urls"],
@@ -257,7 +277,7 @@ class PreparationService:
         return self.get_preparation(preparation_id)
 
     def create_worktree(self, preparation_id: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.settings.policy_guard():
             entry = self._preparation(preparation_id)
             if entry["state"] != "authorized" or entry["authorization"] is None:
                 raise PreparationError("Only an authorized preparation can create a worktree")
@@ -280,6 +300,7 @@ class PreparationService:
                     )
                 state = self.git.inspect(identity)
                 branch = proposal["target_branch"]
+                self._assert_branch_unprotected(branch, self.settings.get())
                 occupied = {
                     item["branch"] for item in state["worktrees"] if item["branch"] is not None
                 }
@@ -313,6 +334,10 @@ class PreparationService:
                     ):
                         raise PreparationError(
                             "Selected remote configuration changed after authorization"
+                        )
+                    if not current_config["push_compatible"]:
+                        raise PreparationError(
+                            "Selected remote has unsupported push side effects configured"
                         )
                     actual_remote = self.git.remote_state(
                         identity.checkout_root,
@@ -383,6 +408,11 @@ class PreparationService:
 
     def get_preparation(self, preparation_id: str) -> dict[str, Any]:
         entry = self._preparation(preparation_id)
+        recoveries = [
+            item
+            for item in self.operations.read()["recoveries"]
+            if item["preparation_id"] == preparation_id
+        ]
         return {
             "id": entry["id"],
             "project_id": entry["project_id"],
@@ -393,6 +423,11 @@ class PreparationService:
             "worktree_path": entry["worktree_path"],
             "worktree_sha": entry["worktree_sha"],
             "last_error": entry["last_error"],
+            "recoveries": recoveries,
+            "recovery_required": any(
+                item.get("recovery_required", item["state"] in {"abort_failed", "ambiguous"})
+                for item in recoveries
+            ),
             "created_at": entry["created_at"],
             "updated_at": entry["updated_at"],
         }
@@ -404,7 +439,7 @@ class PreparationService:
         return [self.get_preparation(item["id"]) for item in records]
 
     def git_review(self, preparation_id: str) -> dict[str, Any]:
-        entry, identity = self._managed_worktree(preparation_id)
+        entry, identity = self._managed_worktree(preparation_id, allow_recovery_required=True)
         return {
             "preparation_id": preparation_id,
             "git": self.git.inspect(identity),
@@ -438,16 +473,27 @@ class PreparationService:
                 raise PreparationError("Checkpoint selection includes an unchanged or staged path")
             if any(_is_sensitive(path) for path in normalized):
                 raise PreparationError("Checkpoint selection includes a protected sensitive path")
-            fingerprints = [
-                _file_fingerprint(identity.checkout_root, path) for path in sorted(normalized)
-            ]
+            self._assert_branch_unprotected(entry["proposal"]["target_branch"], self.settings.get())
             head = self._head(identity.checkout_root)[1]
+            if head != entry["worktree_sha"]:
+                raise PreparationError("Managed worktree HEAD is not a recorded checkpoint")
+            fingerprints = [
+                _file_fingerprint(identity.checkout_root, path, self.git, head)
+                for path in sorted(normalized)
+            ]
+            try:
+                expected_tree_sha = self.git.checkpoint_tree_preview(
+                    identity.checkout_root, sorted(normalized), expected_head_sha=head
+                )
+            except GitOperationError as exc:
+                raise PreparationError("Checkpoint Git tree could not be previewed safely") from exc
             body = {
                 "preparation_id": preparation_id,
                 "project_id": entry["project_id"],
                 "branch": entry["proposal"]["target_branch"],
                 "head_sha": head,
                 "files": fingerprints,
+                "tree_sha": expected_tree_sha,
                 "message": message,
             }
             return {**body, "authorization_digest": _canonical_digest(body)}
@@ -460,7 +506,7 @@ class PreparationService:
         message: str,
         authorization_digest: str,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.settings.policy_guard():
             current = self.checkpoint_preview(preparation_id, files, message)
             if not hmac.compare_digest(current["authorization_digest"], authorization_digest):
                 raise PreparationError("Checkpoint state changed after its preview")
@@ -471,6 +517,7 @@ class PreparationService:
                     sorted(files),
                     message,
                     expected_head_sha=current["head_sha"],
+                    expected_tree_sha=current["tree_sha"],
                 )
             except GitOperationError as exc:
                 self.operations.append_event(
@@ -492,6 +539,7 @@ class PreparationService:
                 "files": sorted(files),
                 "message": message,
                 "commit_sha": sha,
+                "tree_sha": current["tree_sha"],
                 "created_at": _now(),
             }
             self.operations.append_checkpoint(checkpoint)
@@ -517,12 +565,56 @@ class PreparationService:
             remote = proposal["remote"]
             if remote is None:
                 raise PreparationError("No remote was selected for this preparation")
+            self._assert_branch_unprotected(proposal["target_branch"], self.settings.get())
             info = self.git.inspect(identity)
             if info["current_branch"] != proposal["target_branch"]:
                 raise PreparationError("Managed worktree is no longer on its authorized branch")
             if not info["working_tree"]["clean"]:
                 raise PreparationError("Push preview requires a clean managed worktree")
             head = info["head_sha"]
+            if head != entry["worktree_sha"]:
+                raise PreparationError("Managed worktree HEAD is not a recorded checkpoint")
+            try:
+                allowed_trees = {
+                    proposal["base_sha"]: self.git.tree_sha(
+                        identity.checkout_root, proposal["base_sha"]
+                    )
+                }
+                operations = self.operations.read()
+                for checkpoint in operations["checkpoints"]:
+                    if (
+                        checkpoint["preparation_id"] == preparation_id
+                        and checkpoint.get("tree_sha")
+                    ):
+                        actual_tree = self.git.tree_sha(
+                            identity.checkout_root, checkpoint["commit_sha"]
+                        )
+                        if actual_tree == checkpoint["tree_sha"]:
+                            allowed_trees[checkpoint["commit_sha"]] = actual_tree
+                for recovery in operations["recoveries"]:
+                    if (
+                        recovery["preparation_id"] == preparation_id
+                        and recovery["kind"] == "revert"
+                        and recovery["state"] == "completed"
+                        and recovery.get("result_sha")
+                        and recovery.get("result_tree_sha")
+                    ):
+                        actual_tree = self.git.tree_sha(
+                            identity.checkout_root, recovery["result_sha"]
+                        )
+                        if actual_tree == recovery["result_tree_sha"]:
+                            allowed_trees[recovery["result_sha"]] = actual_tree
+                head_tree = (
+                    self.git.tree_sha(identity.checkout_root, head)
+                    if head in allowed_trees
+                    else None
+                )
+            except GitOperationError as exc:
+                raise PreparationError("Recorded Git result could not be reconciled") from exc
+            if head not in allowed_trees or head_tree != allowed_trees[head]:
+                raise PreparationError(
+                    "Managed HEAD is not the authorized base or a registered Agent Studio result"
+                )
             remote_sha = self.git.remote_state(
                 identity.checkout_root,
                 remote,
@@ -531,6 +623,10 @@ class PreparationService:
             )
             self._assert_push_fast_forward(identity.checkout_root, remote_sha, head)
             remote_config = next(item for item in info["remotes"] if item["name"] == remote)
+            if not remote_config["push_compatible"]:
+                raise PreparationError(
+                    "Selected remote has mirror or push-option side effects configured"
+                )
             remote_urls = {
                 "fetch": remote_config["urls"],
                 "push": remote_config["push_urls"],
@@ -552,7 +648,7 @@ class PreparationService:
             return {**body, "authorization_digest": _canonical_digest(body)}
 
     def push(self, preparation_id: str, authorization_digest: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.settings.policy_guard():
             preview = self.push_preview(preparation_id)
             if not hmac.compare_digest(preview["authorization_digest"], authorization_digest):
                 raise PreparationError("Push state changed after its preview")
@@ -564,6 +660,8 @@ class PreparationService:
                     proposal["remote"],
                     proposal["target_branch"],
                     preview["local_sha"],
+                    expected_remote_sha=preview["remote_sha"],
+                    expected_configuration_sha256=preview["remote_configuration_sha256"],
                 )
             except GitOperationError as exc:
                 entry["state"] = "push_diverged"
@@ -599,14 +697,13 @@ class PreparationService:
     def recover_new_branch(
         self, preparation_id: str, *, branch: str, source_sha: str
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.settings.policy_guard():
             entry = self._preparation(preparation_id)
             proposal = entry["proposal"]
             _record, identity = self._identity(entry["project_id"])
             branch = self.git.validate_branch_name(identity.checkout_root, branch)
             settings = self.settings.get()
-            if branch.casefold() in {item.casefold() for item in settings["protected_branches"]}:
-                raise PreparationError("Protected branches cannot be recovery targets")
+            self._assert_branch_unprotected(branch, settings)
             info = self.git.inspect(identity)
             if branch in info["local_branches"] or branch in {
                 item["branch"] for item in info["worktrees"]
@@ -645,7 +742,9 @@ class PreparationService:
                         "sha": resolved_sha,
                         "worktree_path": str(path) if path.exists() else "unavailable",
                         "result_sha": None,
+                        "result_tree_sha": None,
                         "state": "failed",
+                        "recovery_required": False,
                         "created_at": _now(),
                     }
                 )
@@ -661,7 +760,9 @@ class PreparationService:
                 "sha": resolved_sha,
                 "worktree_path": str(path),
                 "result_sha": resolved_sha,
+                "result_tree_sha": self.git.tree_sha(identity.checkout_root, resolved_sha),
                 "state": "created",
+                "recovery_required": False,
                 "created_at": _now(),
             }
             self.operations.append_recovery(result)
@@ -673,7 +774,7 @@ class PreparationService:
             return result
 
     def recover_revert(self, preparation_id: str, commit_sha: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.settings.policy_guard():
             entry, identity = self._managed_worktree(preparation_id)
             known = {
                 item["commit_sha"]
@@ -684,18 +785,22 @@ class PreparationService:
                 raise PreparationError(
                     "Only a checkpoint recorded for this preparation can be reverted"
                 )
+            self._assert_branch_unprotected(entry["proposal"]["target_branch"], self.settings.get())
             _ref, resolved_sha = self.git.resolve_base(identity.checkout_root, commit_sha)
             if resolved_sha != commit_sha:
                 raise PreparationError("Recovery commit is invalid")
+            self._assert_branch_unprotected(entry["proposal"]["target_branch"], self.settings.get())
             recovery_id = str(uuid4())
+            recovery_required = False
             try:
                 result_sha = self.git.revert(identity.checkout_root, commit_sha)
                 state = "completed"
                 outcome = "success"
-            except GitOperationError as exc:
+            except GitRevertError as exc:
                 result_sha = None
-                state = "conflict_aborted" if "conflict" in str(exc).casefold() else "failed"
+                state = exc.outcome
                 outcome = state
+                recovery_required = exc.recovery_required
             result = {
                 "id": recovery_id,
                 "project_id": entry["project_id"],
@@ -705,7 +810,13 @@ class PreparationService:
                 "sha": commit_sha,
                 "worktree_path": str(identity.checkout_root),
                 "result_sha": result_sha,
+                "result_tree_sha": (
+                    self.git.tree_sha(identity.checkout_root, result_sha)
+                    if result_sha is not None
+                    else None
+                ),
                 "state": state,
+                "recovery_required": recovery_required,
                 "created_at": _now(),
             }
             self.operations.append_recovery(result)
@@ -723,7 +834,11 @@ class PreparationService:
                 entry["updated_at"] = _now()
                 self.operations.replace_preparation(entry)
                 return result
-            raise PreparationError("Revert failed; any conflict was aborted without resolution")
+            raise PreparationError(
+                f"Revert outcome is {state}; recovery_required={result['recovery_required']}",
+                outcome=state,
+                recovery_required=result["recovery_required"],
+            )
 
     def _identity(self, project_id: str) -> tuple[Any, RepositoryIdentity]:
         try:
@@ -758,13 +873,22 @@ class PreparationService:
             raise PreparationError("Preparation is not registered")
         return entry
 
-    def _managed_worktree(self, preparation_id: str) -> tuple[dict[str, Any], RepositoryIdentity]:
+    def _managed_worktree(
+        self, preparation_id: str, *, allow_recovery_required: bool = False
+    ) -> tuple[dict[str, Any], RepositoryIdentity]:
         entry = self._preparation(preparation_id)
         if (
             entry["state"] not in {"worktree_ready", "pushed", "push_diverged"}
             or not entry["worktree_path"]
         ):
             raise PreparationError("Preparation has no active managed worktree")
+        if not allow_recovery_required and any(
+            item["preparation_id"] == preparation_id
+            and item["state"] in {"abort_failed", "ambiguous"}
+            and item.get("recovery_required", True)
+            for item in self.operations.read()["recoveries"]
+        ):
+            raise PreparationError("Managed worktree requires recovery before further mutation")
         _project, selected_identity = self._identity(entry["project_id"])
         try:
             identity = self.git.inspect_repository(entry["worktree_path"])
@@ -804,6 +928,13 @@ class PreparationService:
             raise PreparationError(
                 "Remote branch is not an ancestor of the authorized local commit"
             )
+
+    @staticmethod
+    def _assert_branch_unprotected(branch: str, settings: dict[str, Any]) -> None:
+        protected = {"main", "master"}
+        protected.update(item.casefold() for item in settings["protected_branches"])
+        if branch.casefold() in protected:
+            raise PreparationError("Protected branches cannot be modified by this operation")
 
 
 def _canonical_digest(value: dict[str, Any]) -> str:
@@ -871,42 +1002,77 @@ def _is_sensitive(path: str) -> bool:
     )
 
 
-def _file_fingerprint(root: Path, relative: str) -> dict[str, Any]:
+def _file_fingerprint(root: Path, relative: str, git: GitService, head_sha: str) -> dict[str, Any]:
     path = root.joinpath(*PurePosixPath(relative).parts)
     try:
         current = root
+        missing = False
         for part in PurePosixPath(relative).parts[:-1]:
             current = current / part
-            parent_info = current.lstat()
+            try:
+                parent_info = current.lstat()
+            except FileNotFoundError:
+                missing = True
+                break
             if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
                 raise PreparationError("Checkpoint path traverses an unsafe directory")
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise PreparationError("Checkpoint cannot include a symbolic link")
-        elif stat.S_ISREG(info.st_mode):
-            if info.st_size > 50 * 1024 * 1024:
-                raise PreparationError("Checkpoint file exceeds the supported size limit")
-            digest = hashlib.sha256()
-            carry = b""
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise PreparationError("Checkpoint path is not a regular file")
-                while chunk := stream.read(1024 * 1024):
-                    window = carry + chunk
-                    if any(pattern.search(window) for pattern in SECRET_PATTERNS):
-                        raise PreparationError(
-                            "Checkpoint content matches a sensitive credential pattern"
-                        )
-                    carry = window[-256:]
-                    digest.update(chunk)
+        info: os.stat_result | None = None
+        if not missing:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                missing = True
+        if missing:
+            try:
+                entry = git.tracked_file_at(root, head_sha, relative)
+                content = git.read_blob(root, entry["oid"])
+            except GitOperationError as exc:
+                raise PreparationError(
+                    "Deleted checkpoint path is not a regular file tracked by the authorized HEAD"
+                ) from exc
+            _reject_sensitive_content(content)
             return {
                 "path": relative,
-                "kind": "file",
-                "mode": stat.S_IMODE(info.st_mode),
-                "sha256": digest.hexdigest(),
+                "kind": "deleted",
+                "mode": entry["mode"],
+                "git_blob": entry["oid"],
+                "sha256": hashlib.sha256(content).hexdigest(),
             }
-        else:
+        assert info is not None
+        if stat.S_ISLNK(info.st_mode):
+            raise PreparationError("Checkpoint cannot include a symbolic link")
+        if not stat.S_ISREG(info.st_mode):
             raise PreparationError("Checkpoint path is not a regular file")
+        if info.st_size > 50 * 1024 * 1024:
+            raise PreparationError("Checkpoint file exceeds the supported size limit")
+        digest = hashlib.sha256()
+        carry = b""
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            opened_info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened_info.st_mode) or (
+                opened_info.st_dev,
+                opened_info.st_ino,
+            ) != (info.st_dev, info.st_ino):
+                raise PreparationError("Checkpoint file changed during inspection")
+            while chunk := stream.read(1024 * 1024):
+                window = carry + chunk
+                if any(pattern.search(window) for pattern in SECRET_PATTERNS):
+                    raise PreparationError(
+                        "Checkpoint content matches a sensitive credential pattern"
+                    )
+                carry = window[-256:]
+                digest.update(chunk)
+        return {
+            "path": relative,
+            "kind": "file",
+            "mode": "100755" if info.st_mode & 0o111 else "100644",
+            "sha256": digest.hexdigest(),
+        }
     except OSError as exc:
         raise PreparationError("Checkpoint file could not be inspected") from exc
+
+
+def _reject_sensitive_content(content: bytes) -> None:
+    if any(pattern.search(content) for pattern in SECRET_PATTERNS):
+        raise PreparationError("Checkpoint content matches a sensitive credential pattern")

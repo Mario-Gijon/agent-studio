@@ -458,7 +458,14 @@ def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
                 preparation_id, body.commit_sha.lower()
             )
         except PreparationError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            detail: str | dict[str, Any] = str(exc)
+            if exc.outcome is not None:
+                detail = {
+                    "message": str(exc),
+                    "outcome": exc.outcome,
+                    "recovery_required": exc.recovery_required,
+                }
+            raise HTTPException(status_code=409, detail=detail) from exc
 
     return app
 

@@ -121,7 +121,7 @@ def validate_operations(value: Any) -> dict[str, Any]:
 
     checkpoint_ids: set[str] = set()
     for item in checkpoints:
-        if not isinstance(item, dict) or set(item) != {
+        checkpoint_keys = {
             "id",
             "project_id",
             "preparation_id",
@@ -129,6 +129,10 @@ def validate_operations(value: Any) -> dict[str, Any]:
             "message",
             "commit_sha",
             "created_at",
+        }
+        if not isinstance(item, dict) or frozenset(item) not in {
+            frozenset(checkpoint_keys),
+            frozenset(checkpoint_keys | {"tree_sha"}),
         }:
             raise ValueError("invalid checkpoint record")
         _validate_id(item["id"])
@@ -153,6 +157,10 @@ def validate_operations(value: Any) -> dict[str, Any]:
             or not item["message"]
             or len(item["message"]) > 512
             or not re.fullmatch(r"[0-9a-f]{40,64}", str(item["commit_sha"]))
+            or (
+                "tree_sha" in item
+                and not re.fullmatch(r"[0-9a-f]{40,64}", str(item["tree_sha"]))
+            )
         ):
             raise ValueError("invalid checkpoint contents")
         if len(set(item["files"])) != len(item["files"]):
@@ -161,7 +169,7 @@ def validate_operations(value: Any) -> dict[str, Any]:
 
     recovery_ids: set[str] = set()
     for item in recoveries:
-        if not isinstance(item, dict) or set(item) != {
+        recovery_keys = {
             "id",
             "project_id",
             "preparation_id",
@@ -172,6 +180,11 @@ def validate_operations(value: Any) -> dict[str, Any]:
             "result_sha",
             "state",
             "created_at",
+        }
+        optional_recovery_keys = {"result_tree_sha", "recovery_required"}
+        if not isinstance(item, dict) or frozenset(item) not in {
+            frozenset(recovery_keys),
+            frozenset(recovery_keys | optional_recovery_keys),
         }:
             raise ValueError("invalid recovery record")
         _validate_id(item["id"])
@@ -186,8 +199,17 @@ def validate_operations(value: Any) -> dict[str, Any]:
             isinstance(item[key], str) for key in ("branch", "sha", "worktree_path", "state")
         ):
             raise ValueError("invalid recovery fields")
-        if item["state"] not in {"created", "completed", "conflict_aborted", "failed"}:
+        if item["state"] not in {
+            "created",
+            "completed",
+            "conflict_aborted",
+            "abort_failed",
+            "ambiguous",
+            "failed",
+        }:
             raise ValueError("invalid recovery state")
+        if "recovery_required" in item and not isinstance(item["recovery_required"], bool):
+            raise ValueError("invalid recovery-required marker")
         if item["worktree_path"] != "unavailable" and not Path(item["worktree_path"]).is_absolute():
             raise ValueError("recovery worktree path must be absolute")
         if not re.fullmatch(r"[0-9a-f]{40,64}", item["sha"]):
@@ -196,6 +218,10 @@ def validate_operations(value: Any) -> dict[str, Any]:
             r"[0-9a-f]{40,64}", str(item["result_sha"])
         ):
             raise ValueError("invalid recovery result SHA")
+        if "result_tree_sha" in item and item["result_tree_sha"] is not None and not re.fullmatch(
+            r"[0-9a-f]{40,64}", str(item["result_tree_sha"])
+        ):
+            raise ValueError("invalid recovery result tree SHA")
         _validate_time(item["created_at"])
 
     if len(events) > 100_000:
