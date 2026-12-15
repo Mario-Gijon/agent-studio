@@ -1,4 +1,4 @@
-"""Asynchronous line-delimited JSON-RPC transport for a child process."""
+"""Bounded asynchronous stdio transport for a single owned JSON-RPC process."""
 
 from __future__ import annotations
 
@@ -12,26 +12,32 @@ JsonValue = Any
 ServerRequestHandler = Callable[[str, JsonValue], Awaitable[JsonValue]]
 
 
-class JsonRpcError(Exception):
-    """A JSON-RPC error returned by the peer."""
+class JsonRpcTransportError(RuntimeError):
+    """The stdio transport cannot preserve a healthy protocol stream."""
 
+
+class JsonRpcProtocolError(JsonRpcTransportError):
+    """The peer emitted malformed or unsupported protocol data."""
+
+
+class JsonRpcDisconnectedError(JsonRpcTransportError):
+    """The peer process or its stdout reader disconnected."""
+
+
+class JsonRpcEventOverflowError(JsonRpcTransportError):
+    """The bounded notification stream overflowed and lost continuity."""
+
+
+class JsonRpcTimeoutError(TimeoutError):
+    """A JSON-RPC request did not receive a response in time."""
+
+
+class JsonRpcError(RuntimeError):
     def __init__(self, code: int, message: str, data: JsonValue = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.data = data
-
-
-class JsonRpcProtocolError(Exception):
-    """The peer emitted data that is not a valid JSON-RPC message."""
-
-
-class JsonRpcDisconnectedError(Exception):
-    """The peer process closed its protocol stream."""
-
-
-class JsonRpcTimeoutError(TimeoutError):
-    """A JSON-RPC request did not receive a response in time."""
 
 
 @dataclass(frozen=True)
@@ -41,21 +47,27 @@ class JsonRpcNotification:
 
 
 class JsonRpcClient:
-    """Own one JSON-RPC subprocess and multiplex its bidirectional stdio stream."""
+    """Own one App Server child and multiplex its bidirectional stdio stream."""
 
     def __init__(
         self,
         command: tuple[str, ...],
         *,
         request_timeout: float = 30.0,
+        server_request_timeout: float = 5.0,
         server_request_handler: ServerRequestHandler | None = None,
         notification_queue_size: int = 256,
+        max_server_requests: int = 8,
     ) -> None:
         if not command:
             raise ValueError("command must not be empty")
+        if notification_queue_size < 1 or max_server_requests < 1:
+            raise ValueError("queue and server-request limits must be positive")
         self.command = command
         self.request_timeout = request_timeout
+        self.server_request_timeout = server_request_timeout
         self.server_request_handler = server_request_handler
+        self.max_server_requests = max_server_requests
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -65,16 +77,38 @@ class JsonRpcClient:
         self._notifications: asyncio.Queue[JsonRpcNotification] = asyncio.Queue(
             maxsize=notification_queue_size
         )
+        self._notification_ready = asyncio.Event()
+        self._reader_error: JsonRpcTransportError | None = None
+        self._reader_finished = False
         self._closed = False
-        self._reader_error: Exception | None = None
+        self._close_lock = asyncio.Lock()
+        self._server_request_tasks: set[asyncio.Task[None]] = set()
+        self._server_request_ids: set[int | str] = set()
 
     @property
     def is_running(self) -> bool:
-        return self._process is not None and self._process.returncode is None and not self._closed
+        process = self._process
+        reader = self._reader_task
+        return (
+            process is not None
+            and process.returncode is None
+            and not self._closed
+            and self._reader_error is None
+            and reader is not None
+            and not reader.done()
+        )
 
     @property
     def returncode(self) -> int | None:
         return None if self._process is None else self._process.returncode
+
+    @property
+    def transport_error(self) -> str | None:
+        return _safe_transport_error(self._reader_error)
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
 
     async def start(self) -> None:
         if self._process is not None:
@@ -100,10 +134,7 @@ class JsonRpcClient:
         *,
         timeout: float | None = None,
     ) -> JsonValue:
-        process = self._require_process()
-        if process.stdin is None:
-            raise JsonRpcDisconnectedError("Codex App Server stdin is unavailable")
-
+        self._require_healthy_process()
         self._next_id += 1
         request_id = self._next_id
         future = asyncio.get_running_loop().create_future()
@@ -114,52 +145,90 @@ class JsonRpcClient:
 
         try:
             await self._write(message)
+            request_timeout = self.request_timeout if timeout is None else timeout
             try:
-                return await asyncio.wait_for(future, timeout or self.request_timeout)
+                return await asyncio.wait_for(future, request_timeout)
             except TimeoutError as exc:
-                message = f"Timed out waiting for JSON-RPC method {method}"
-                raise JsonRpcTimeoutError(message) from exc
+                raise JsonRpcTimeoutError(
+                    f"Timed out waiting for JSON-RPC method {method}"
+                ) from exc
         finally:
             self._pending.pop(request_id, None)
             if not future.done():
                 future.cancel()
 
     async def notify(self, method: str, params: JsonValue | None = None) -> None:
+        self._require_healthy_process()
         message: dict[str, JsonValue] = {"method": method}
         if params is not None:
             message["params"] = params
         await self._write(message)
 
     async def next_notification(self, *, timeout: float | None = None) -> JsonRpcNotification:
-        try:
-            if timeout is None:
-                return await self._notifications.get()
-            return await asyncio.wait_for(self._notifications.get(), timeout)
-        except TimeoutError as exc:
-            raise JsonRpcTimeoutError("Timed out waiting for a Codex notification") from exc
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            if self._reader_error is not None:
+                raise _copy_transport_error(self._reader_error)
+            try:
+                notification = self._notifications.get_nowait()
+            except asyncio.QueueEmpty:
+                self._notification_ready.clear()
+                if not self._notifications.empty():
+                    continue
+                if self._reader_error is not None or self._reader_finished:
+                    raise JsonRpcDisconnectedError("Codex App Server notification stream ended")
+                wait_timeout = None if deadline is None else deadline - loop.time()
+                if wait_timeout is not None and wait_timeout <= 0:
+                    raise JsonRpcTimeoutError("Timed out waiting for a Codex notification")
+                try:
+                    await asyncio.wait_for(self._notification_ready.wait(), wait_timeout)
+                except TimeoutError as exc:
+                    raise JsonRpcTimeoutError("Timed out waiting for a Codex notification") from exc
+            else:
+                if self._notifications.empty():
+                    self._notification_ready.clear()
+                return notification
 
     async def close(self, *, grace_period: float = 3.0) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        process = self._process
-        if process is not None and process.returncode is None:
-            if process.stdin is not None:
-                try:
-                    await self._write({"method": "exit"}, allow_closed=True)
-                except (BrokenPipeError, JsonRpcDisconnectedError, RuntimeError):
-                    pass
-            try:
-                await asyncio.wait_for(process.wait(), timeout=grace_period)
-            except TimeoutError:
-                process.terminate()
+        async with self._close_lock:
+            if self._closed:
+                await self._join_owned_tasks()
+                return
+            self._closed = True
+
+            request_tasks = tuple(self._server_request_tasks)
+            for task in request_tasks:
+                task.cancel()
+            if request_tasks:
+                await asyncio.gather(*request_tasks, return_exceptions=True)
+            self._server_request_tasks.clear()
+            self._server_request_ids.clear()
+
+            process = self._process
+            if process is not None and process.returncode is None:
+                if process.stdin is not None:
+                    try:
+                        await self._write({"method": "exit"}, allow_closed=True)
+                    except BrokenPipeError, JsonRpcDisconnectedError, RuntimeError:
+                        pass
                 try:
                     await asyncio.wait_for(process.wait(), timeout=grace_period)
                 except TimeoutError:
-                    process.kill()
-                    await process.wait()
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=grace_period)
+                    except TimeoutError:
+                        process.kill()
+                        await process.wait()
 
-        self._fail_pending(JsonRpcDisconnectedError("Codex App Server process closed"))
+            self._mark_reader_failed(
+                JsonRpcDisconnectedError("Codex App Server process closed"),
+                notify_pending=True,
+            )
+            await self._join_owned_tasks()
+
+    async def _join_owned_tasks(self) -> None:
         tasks = [task for task in (self._reader_task, self._stderr_task) if task is not None]
         for task in tasks:
             if not task.done():
@@ -167,13 +236,26 @@ class JsonRpcClient:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _require_process(self) -> asyncio.subprocess.Process:
+    def _require_healthy_process(self) -> asyncio.subprocess.Process:
         process = self._process
-        if process is None or process.returncode is not None or self._closed:
-            raise JsonRpcDisconnectedError("Codex App Server is not connected")
+        if self._reader_error is not None:
+            raise _copy_transport_error(self._reader_error)
+        if (
+            process is None
+            or process.returncode is not None
+            or self._closed
+            or self._reader_task is None
+            or self._reader_task.done()
+        ):
+            raise JsonRpcDisconnectedError("Codex App Server transport is unavailable")
         return process
 
-    async def _write(self, message: Mapping[str, JsonValue], *, allow_closed: bool = False) -> None:
+    async def _write(
+        self,
+        message: Mapping[str, JsonValue],
+        *,
+        allow_closed: bool = False,
+    ) -> None:
         process = self._process
         if process is None or process.stdin is None or process.returncode is not None:
             raise JsonRpcDisconnectedError("Codex App Server is not connected")
@@ -186,13 +268,16 @@ class JsonRpcClient:
                 process.stdin.write(encoded)
                 await process.stdin.drain()
             except (BrokenPipeError, ConnectionResetError) as exc:
-                raise JsonRpcDisconnectedError("Codex App Server closed its input stream") from exc
+                error = JsonRpcDisconnectedError("Codex App Server closed its input stream")
+                self._mark_reader_failed(error)
+                raise error from exc
 
     async def _read_stdout(self) -> None:
         process = self._process
         if process is None or process.stdout is None:
+            self._mark_reader_failed(JsonRpcDisconnectedError("Codex stdout is unavailable"))
+            self._reader_finished = True
             return
-        failure: Exception | None = None
         try:
             while line := await process.stdout.readline():
                 try:
@@ -202,12 +287,19 @@ class JsonRpcClient:
                 await self._dispatch(message)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # Fail pending requests if the stream or peer becomes unusable.
-            failure = exc
-            self._reader_error = exc
+        except JsonRpcTransportError as exc:
+            self._mark_reader_failed(exc)
+        except Exception:
+            self._mark_reader_failed(
+                JsonRpcProtocolError("Codex App Server response reader failed")
+            )
         finally:
-            detail = "Codex App Server closed its output stream"
-            self._fail_pending(failure or JsonRpcDisconnectedError(detail))
+            self._reader_finished = True
+            if not self._closed and self._reader_error is None:
+                self._mark_reader_failed(
+                    JsonRpcDisconnectedError("Codex App Server closed its output stream")
+                )
+            self._notification_ready.set()
 
     async def _dispatch(self, message: JsonValue) -> None:
         if not isinstance(message, dict):
@@ -217,14 +309,22 @@ class JsonRpcClient:
 
         if "id" in message and ("result" in message or "error" in message):
             request_id = message["id"]
+            if not isinstance(request_id, (int, str)) or isinstance(request_id, bool):
+                raise JsonRpcProtocolError("Codex sent an invalid response id")
+            if "result" in message and "error" in message:
+                raise JsonRpcProtocolError("Codex sent a response with both result and error")
+            error = message.get("error")
+            if "error" in message and (
+                not isinstance(error, dict)
+                or not isinstance(error.get("code"), int)
+                or isinstance(error.get("code"), bool)
+            ):
+                raise JsonRpcProtocolError("Codex sent an invalid JSON-RPC error response")
             future = self._pending.get(request_id)
             if future is None or future.done():
-                return  # A timed-out request may still receive a late response.
+                return
             if "error" in message:
-                error = message["error"]
-                if not isinstance(error, dict) or not isinstance(error.get("code"), int):
-                    future.set_exception(JsonRpcProtocolError("Invalid JSON-RPC error response"))
-                    return
+                assert isinstance(error, dict)
                 future.set_exception(
                     JsonRpcError(
                         error["code"],
@@ -238,16 +338,57 @@ class JsonRpcClient:
 
         method = message.get("method")
         if not isinstance(method, str):
-            message = "Codex App Server message is missing a method or response id"
-            raise JsonRpcProtocolError(message)
+            raise JsonRpcProtocolError("Codex message is missing a method or response id")
         params = message.get("params", {})
+        if not isinstance(params, (dict, list)):
+            raise JsonRpcProtocolError("Codex sent invalid JSON-RPC parameters")
         if "id" in message:
-            await self._handle_server_request(message["id"], method, params)
+            request_id = message["id"]
+            if not isinstance(request_id, (int, str)) or isinstance(request_id, bool):
+                raise JsonRpcProtocolError("Codex sent an invalid server-request id")
+            self._schedule_server_request(request_id, method, params)
+            return
+
+        if self._reader_error is not None:
             return
         notification = JsonRpcNotification(method=method, params=params)
         if self._notifications.full():
-            self._notifications.get_nowait()
+            self._mark_reader_failed(
+                JsonRpcEventOverflowError(
+                    "Codex notification queue overflowed; reconcile session state before continuing"
+                )
+            )
+            return
         self._notifications.put_nowait(notification)
+        self._notification_ready.set()
+
+    def _schedule_server_request(
+        self, request_id: int | str, method: str, params: JsonValue
+    ) -> None:
+        if self._closed:
+            return
+        if request_id in self._server_request_ids:
+            self._mark_reader_failed(
+                JsonRpcProtocolError("Codex reused an active server-request id")
+            )
+            return
+        if len(self._server_request_tasks) >= self.max_server_requests:
+            self._mark_reader_failed(
+                JsonRpcEventOverflowError(
+                    "Too many concurrent Codex server requests; transport continuity invalidated"
+                )
+            )
+            return
+        self._server_request_ids.add(request_id)
+        task = asyncio.create_task(
+            self._handle_server_request(request_id, method, params),
+            name=f"codex-server-request-{request_id}",
+        )
+        self._server_request_tasks.add(task)
+        task.add_done_callback(self._server_request_finished)
+
+    def _server_request_finished(self, task: asyncio.Task[None]) -> None:
+        self._server_request_tasks.discard(task)
 
     async def _handle_server_request(
         self,
@@ -255,26 +396,38 @@ class JsonRpcClient:
         method: str,
         params: JsonValue,
     ) -> None:
-        if self.server_request_handler is None:
-            response: dict[str, JsonValue] = {
-                "id": request_id,
-                "error": {"code": -32601, "message": "Unsupported server request"},
-            }
-        else:
-            try:
-                result = await self.server_request_handler(method, params)
-                response = {"id": request_id, "result": result}
-            except JsonRpcError as exc:
-                response = {
+        try:
+            if self.server_request_handler is None:
+                response: dict[str, JsonValue] = {
                     "id": request_id,
-                    "error": {"code": exc.code, "message": exc.message, "data": exc.data},
+                    "error": {"code": -32601, "message": "Unsupported server request"},
                 }
-            except Exception:
-                response = {
-                    "id": request_id,
-                    "error": {"code": -32603, "message": "Server request handler failed"},
-                }
-        await self._write(response)
+            else:
+                try:
+                    result = await asyncio.wait_for(
+                        self.server_request_handler(method, params),
+                        timeout=self.server_request_timeout,
+                    )
+                    response = {"id": request_id, "result": result}
+                except TimeoutError:
+                    response = {
+                        "id": request_id,
+                        "error": {"code": -32000, "message": "Server request timed out"},
+                    }
+                except Exception:
+                    response = {
+                        "id": request_id,
+                        "error": {"code": -32603, "message": "Server request handler failed"},
+                    }
+            await self._write(response)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._mark_reader_failed(
+                JsonRpcDisconnectedError("Unable to respond to a Codex server request")
+            )
+        finally:
+            self._server_request_ids.discard(request_id)
 
     async def _drain_stderr(self) -> None:
         process = self._process
@@ -282,12 +435,38 @@ class JsonRpcClient:
             return
         try:
             while await process.stderr.read(4096):
-                # Stderr is drained to avoid blocking the child, but never retained or logged.
+                # stderr is drained to avoid blocking; its contents are never retained or logged.
                 pass
         except asyncio.CancelledError:
             raise
 
-    def _fail_pending(self, exc: Exception) -> None:
+    def _mark_reader_failed(
+        self,
+        error: JsonRpcTransportError,
+        *,
+        notify_pending: bool = True,
+    ) -> None:
+        if self._reader_error is None:
+            self._reader_error = error
+            if notify_pending:
+                self._fail_pending(error)
+        self._notification_ready.set()
+
+    def _fail_pending(self, error: JsonRpcTransportError) -> None:
         for future in tuple(self._pending.values()):
             if not future.done():
-                future.set_exception(type(exc)(str(exc)))
+                future.set_exception(_copy_transport_error(error))
+
+
+def _copy_transport_error(error: JsonRpcTransportError) -> JsonRpcTransportError:
+    return type(error)(str(error))
+
+
+def _safe_transport_error(error: JsonRpcTransportError | None) -> str | None:
+    if error is None:
+        return None
+    if isinstance(error, JsonRpcEventOverflowError):
+        return "notification_stream_invalidated"
+    if isinstance(error, JsonRpcProtocolError):
+        return "protocol_stream_failed"
+    return "disconnected"

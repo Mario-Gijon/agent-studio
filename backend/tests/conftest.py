@@ -4,13 +4,16 @@ import sys
 
 import pytest
 
-FAKE_APP_SERVER = r'''
+FAKE_APP_SERVER = r"""
 import asyncio
 import json
+import os
 import sys
 
 write_lock = asyncio.Lock()
 waiting_for_server_response = {}
+threads = {}
+thread_counter = 0
 
 async def write(message):
     async with write_lock:
@@ -23,6 +26,7 @@ async def delayed_response(request_id, value, delay):
     await write({"jsonrpc": "2.0", "id": request_id, "result": {"value": value}})
 
 async def main():
+    global thread_counter
     tasks = set()
     while True:
         line = await asyncio.to_thread(sys.stdin.readline)
@@ -74,6 +78,31 @@ async def main():
                 "method": "server/check",
                 "params": {"challenge": "ok"},
             })
+        elif method == "test/nested-server-request":
+            server_id = "server-nested"
+            waiting_for_server_response[server_id] = request_id
+            await write({
+                "jsonrpc": "2.0",
+                "id": server_id,
+                "method": "server/check",
+                "params": {"challenge": "nested"},
+            })
+        elif method == "test/server-request-timeout":
+            server_id = "server-slow"
+            waiting_for_server_response[server_id] = request_id
+            await write({"jsonrpc": "2.0", "id": server_id, "method": "server/slow", "params": {}})
+        elif method == "test/burst":
+            count = message.get("params", {}).get("count", 4)
+            for index in range(count):
+                await write({
+                    "jsonrpc": "2.0",
+                    "method": "account/changed",
+                    "params": {"index": index},
+                })
+            await write({"jsonrpc": "2.0", "id": request_id, "result": {"ok": True}})
+        elif method == "test/close-stdout":
+            os.close(1)
+            continue
         elif method == "test/emit":
             params = message.get("params", {})
             await write({
@@ -82,11 +111,55 @@ async def main():
                 "params": params.get("event", {}),
             })
             await write({"jsonrpc": "2.0", "id": request_id, "result": {"ok": True}})
+        elif method == "thread/start":
+            thread_counter += 1
+            thread_id = f"thread-{thread_counter}"
+            params = message.get("params", {})
+            cwd = params.get("cwd")
+            thread = {
+                "id": thread_id,
+                "cwd": cwd,
+                "model": "gpt-6-luna",
+                "status": {"type": "idle", "activeFlags": []},
+                "turns": [],
+            }
+            threads[thread_id] = thread
+            await write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "thread": thread,
+                    "model": "gpt-6-luna",
+                    "modelProvider": "openai",
+                    "cwd": cwd,
+                    "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots", []),
+                    "serviceTier": "default",
+                    "approvalPolicy": params.get("approvalPolicy"),
+                    "sandbox": {
+                        "type": "workspaceWrite",
+                        "writableRoots": [cwd],
+                        "networkAccess": False,
+                    },
+                },
+            })
+        elif method == "thread/read":
+            thread_id = message.get("params", {}).get("threadId")
+            await write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {"thread": threads[thread_id]},
+            })
         elif method == "test/error":
             await write({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "error": {"code": -32001, "message": "simulated failure"},
+            })
+        elif method == "test/invalid-rpc-error":
+            await write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": "not-an-integer", "message": "invalid"},
             })
         elif method == "test/timeout":
             continue
@@ -107,7 +180,7 @@ async def main():
         await asyncio.gather(*tasks, return_exceptions=True)
 
 asyncio.run(main())
-'''
+"""
 
 
 @pytest.fixture

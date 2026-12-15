@@ -1,4 +1,4 @@
-"""Codex App Server lifecycle and version-pinned RPC operations."""
+"""Version-pinned Codex App Server transport and supervised session adapter."""
 
 from __future__ import annotations
 
@@ -6,14 +6,20 @@ import asyncio
 import os
 import re
 import shlex
+import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent_studio.codex.events import BoundedEventStream
 from agent_studio.codex.rpc import (
     JsonRpcClient,
+    JsonRpcError,
     JsonRpcNotification,
+    JsonRpcTimeoutError,
+    JsonRpcTransportError,
     ServerRequestHandler,
 )
 
@@ -21,66 +27,97 @@ CODEX_MODEL = "gpt-6-luna"
 STANDARD_SERVICE_TIER = "default"
 ALLOWED_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 PROTOCOL_VERSION = "0.175.0"
-DEFAULT_COMMAND = ("codex", "app-server", "--listen", "stdio://")
+DEFAULT_COMMAND = (
+    "codex",
+    "app-server",
+    "--listen",
+    "stdio://",
+    "--disable",
+    "multi_agent_v2",
+    "--disable",
+    "multi_agent",
+)
 TurnEventHandler = Callable[[JsonRpcNotification], Awaitable[None]]
+TERMINAL_TURN_STATES = frozenset({"completed", "interrupted", "failed"})
+GLOBAL_METHOD_PREFIXES = ("account/", "model/", "config/", "deprecation/")
 
 
 class CodexUnavailableError(RuntimeError):
-    """The owned App Server process is not ready for requests."""
+    """The owned App Server process or managed session is not ready."""
 
 
-@dataclass(frozen=True)
-class NativeAgentPolicy:
-    """Conservative per-thread multi-agent v2 settings for AS.01."""
+class SessionPolicyError(CodexUnavailableError):
+    """A managed session no longer meets its explicit execution policy."""
 
-    max_concurrent_threads: int = 2
-    subagent_effort: str = "low"
 
-    def as_codex_config(self) -> dict[str, Any]:
-        if self.max_concurrent_threads != 2:
-            raise ValueError("AS.01 limits native multi-agent sessions to two concurrent threads")
-        if self.subagent_effort not in ALLOWED_EFFORTS:
-            raise ValueError("unsupported subagent reasoning effort")
-        return {
-            "agents": {
-                "default_subagent_model": CODEX_MODEL,
-                "default_subagent_reasoning_effort": self.subagent_effort,
-                "implementer": {
-                    "description": (
-                        "Complete only the assigned bounded task; do not delegate further."
-                    ),
-                },
-            },
-            "features": {
-                "multi_agent_v2": {
-                    "enabled": True,
-                    "max_concurrent_threads_per_session": self.max_concurrent_threads,
-                    "expose_spawn_agent_model_overrides": False,
-                    "non_code_mode_only": False,
-                }
-            },
-        }
+class SessionOwnershipError(CodexUnavailableError):
+    """An operation targets a thread or turn not owned by this adapter."""
+
+
+class TurnStartAmbiguousError(CodexUnavailableError):
+    """The server may have started a turn after the local request timed out."""
+
+
+@dataclass
+class ManagedTurn:
+    turn_id: str
+    client_user_message_id: str
+    requested_effort: str
+    status: str = "inProgress"
+    terminal_event_seen: bool = False
+
+
+@dataclass
+class ManagedSession:
+    session_id: str
+    thread_id: str
+    workspace: Path
+    role: str
+    approval_policy: str
+    sandbox: str
+    ephemeral: bool
+    delegation_disable_requested: bool
+    process_delegation_disable_flags_requested: bool
+    model_fallback_disable_requested: bool
+    policy_confirmed: bool
+    turns: dict[str, ManagedTurn] = field(default_factory=dict)
+    active_turn_id: str | None = None
+    start_uncertain: bool = False
+    starting_turn: bool = False
+    event_continuity_valid: bool = True
+    state_condition: asyncio.Condition = field(default_factory=asyncio.Condition)
+    subscribers: set[CodexEventSubscription] = field(default_factory=set)
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending_turn_events: deque[JsonRpcNotification] = field(default_factory=deque)
+    pre_subscription_events: deque[JsonRpcNotification] = field(default_factory=deque)
+    awaiting_first_subscriber: bool = True
+    pending_baseline_turn_ids: set[str] | None = None
+    pending_client_message_id: str | None = None
+    turn_slot_held: bool = False
 
 
 class CodexEventSubscription:
-    """Independent event queue for one root Codex thread and its child threads."""
+    """Bounded per-session stream. Overflow is visible and requires reconciliation."""
 
-    def __init__(self, root_thread_id: str, *, queue_size: int = 256) -> None:
-        self.root_thread_id = root_thread_id
-        self._queue: asyncio.Queue[JsonRpcNotification] = asyncio.Queue(maxsize=queue_size)
+    def __init__(self, thread_id: str, *, queue_size: int = 256) -> None:
+        self.root_thread_id = thread_id
+        self._stream = BoundedEventStream(maxsize=queue_size, name="session event stream")
 
     def publish(self, event: JsonRpcNotification) -> None:
-        if self._queue.full():
-            self._queue.get_nowait()
-        self._queue.put_nowait(event)
+        self._stream.publish(event)
+
+    def invalidate(self, reason: str) -> None:
+        self._stream.invalidate(reason)
 
     async def next_event(self, *, timeout: float | None = None) -> JsonRpcNotification:
-        if timeout is None:
-            return await self._queue.get()
-        return await asyncio.wait_for(self._queue.get(), timeout)
+        return await self._stream.next_event(timeout=timeout)
+
+    def reset_after_reconciliation(self) -> None:
+        self._stream.reset_after_reconciliation()
+
 
 class CodexAppServer:
-    """Owns one Codex App Server process and exposes typed domain operations."""
+    """Owns one Codex process and only operates on explicitly registered threads."""
 
     def __init__(
         self,
@@ -88,31 +125,56 @@ class CodexAppServer:
         command: tuple[str, ...] | None = None,
         request_timeout: float = 30.0,
         startup_timeout: float = 20.0,
-        native_agent_policy: NativeAgentPolicy | None = None,
+        turn_start_timeout: float | None = None,
         server_request_handler: ServerRequestHandler | None = None,
         client_factory: Callable[..., JsonRpcClient] = JsonRpcClient,
+        event_queue_size: int = 512,
+        session_queue_size: int = 256,
+        max_unmatched_events: int = 128,
+        max_concurrent_turns: int = 2,
+        turn_slot_timeout: float = 10.0,
     ) -> None:
         override = os.environ.get("CODEX_APP_SERVER_COMMAND")
-        self.command = command or (tuple(shlex.split(override)) if override else DEFAULT_COMMAND)
+        chosen = command or (tuple(shlex.split(override)) if override else DEFAULT_COMMAND)
+        self.command = _with_delegation_disabled(chosen)
         if not self.command:
             raise ValueError("Codex App Server command must not be empty")
         self.request_timeout = request_timeout
         self.startup_timeout = startup_timeout
-        self.native_agent_policy = native_agent_policy or NativeAgentPolicy()
+        self.turn_start_timeout = turn_start_timeout or request_timeout
         self.server_request_handler = server_request_handler
         self.client_factory = client_factory
+        self.event_queue_size = event_queue_size
+        self.session_queue_size = session_queue_size
+        self.max_unmatched_events = max_unmatched_events
+        if max_concurrent_turns < 1 or turn_slot_timeout <= 0:
+            raise ValueError("turn concurrency and timeout must be positive")
+        self.max_concurrent_turns = max_concurrent_turns
+        self.turn_slot_timeout = turn_slot_timeout
+        self._turn_slots = asyncio.BoundedSemaphore(max_concurrent_turns)
         self._rpc: JsonRpcClient | None = None
         self._cli_version: str | None = None
         self._server_version: str | None = None
         self.last_error: str | None = None
         self._event_task: asyncio.Task[None] | None = None
-        self._all_events: asyncio.Queue[JsonRpcNotification] = asyncio.Queue(maxsize=512)
-        self._event_subscribers: set[CodexEventSubscription] = set()
-        self._thread_roots: dict[str, str] = {}
+        self._global_events = BoundedEventStream(
+            maxsize=event_queue_size, name="global event stream"
+        )
+        self._unmatched_events: deque[JsonRpcNotification] = deque()
+        self._sessions: dict[str, ManagedSession] = {}
+        self._sessions_by_local_id: dict[str, ManagedSession] = {}
+        self._event_lock = asyncio.Lock()
+        self._closing = False
 
     @property
     def connected(self) -> bool:
-        return self._rpc is not None and self._rpc.is_running
+        return (
+            self._rpc is not None
+            and self._rpc.is_running
+            and self._event_task is not None
+            and not self._event_task.done()
+            and not self._closing
+        )
 
     @property
     def server_version(self) -> str | None:
@@ -121,6 +183,10 @@ class CodexAppServer:
     @property
     def cli_version(self) -> str | None:
         return self._cli_version
+
+    @property
+    def transport_error(self) -> str | None:
+        return None if self._rpc is None else self._rpc.transport_error
 
     async def start(self) -> None:
         if self.connected:
@@ -131,6 +197,7 @@ class CodexAppServer:
             server_request_handler=self.server_request_handler,
         )
         self._rpc = rpc
+        self._closing = False
         try:
             self._cli_version = await self._detect_cli_version()
             await rpc.start()
@@ -148,18 +215,15 @@ class CodexAppServer:
             )
             await rpc.notify("initialized")
             if isinstance(response, dict):
-                server_info = response.get("serverInfo")
-                if isinstance(server_info, dict) and isinstance(server_info.get("version"), str):
-                    self._server_version = server_info["version"]
+                info = response.get("serverInfo")
+                if isinstance(info, dict) and isinstance(info.get("version"), str):
+                    self._server_version = info["version"]
             self._event_task = asyncio.create_task(
-                self._dispatch_events(),
-                name="codex-session-event-dispatcher",
+                self._dispatch_events(), name="codex-session-event-dispatcher"
             )
             self.last_error = None
         except Exception as exc:
-            self.last_error = (
-                str(exc) if isinstance(exc, CodexUnavailableError) else _safe_error_message(exc)
-            )
+            self.last_error = _safe_error_message(exc)
             await rpc.close()
             self._rpc = None
             raise CodexUnavailableError(self.last_error) from exc
@@ -188,48 +252,44 @@ class CodexAppServer:
         return version
 
     async def close(self) -> None:
+        self._closing = True
         rpc, self._rpc = self._rpc, None
         if rpc is not None:
             await rpc.close()
-        if self._event_task is not None:
-            if not self._event_task.done():
-                self._event_task.cancel()
-            await asyncio.gather(self._event_task, return_exceptions=True)
-            self._event_task = None
-        self._event_subscribers.clear()
-        self._thread_roots.clear()
+        task, self._event_task = self._event_task, None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        for session in tuple(self._sessions.values()):
+            for subscription in tuple(session.subscribers):
+                subscription.invalidate("owned App Server closed")
+            session.subscribers.clear()
+            self._release_turn_slot(session)
+        self._sessions.clear()
+        self._sessions_by_local_id.clear()
+        self._global_events.close("owned App Server closed")
 
-    async def request(self, method: str, params: Any = None) -> Any:
+    async def _request(
+        self, method: str, params: Any = None, *, timeout: float | None = None
+    ) -> Any:
         rpc = self._rpc
-        if rpc is None or not rpc.is_running:
-            raise CodexUnavailableError("Codex App Server is disconnected")
-        return await rpc.request(method, params)
-
-    async def next_event(self, *, timeout: float | None = None) -> JsonRpcNotification:
-        if timeout is None:
-            return await self._all_events.get()
+        if not self.connected or rpc is None:
+            self.last_error = rpc.transport_error if rpc is not None else "disconnected"
+            raise CodexUnavailableError("Codex App Server transport is unavailable")
         try:
-            return await asyncio.wait_for(self._all_events.get(), timeout)
-        except TimeoutError as exc:
-            raise TimeoutError("Timed out waiting for a Codex event") from exc
-
-    def subscribe_events(self, root_thread_id: str) -> CodexEventSubscription:
-        if not root_thread_id.strip():
-            raise ValueError("root_thread_id must not be empty")
-        subscription = CodexEventSubscription(root_thread_id)
-        self._event_subscribers.add(subscription)
-        self._thread_roots.setdefault(root_thread_id, root_thread_id)
-        return subscription
-
-    def unsubscribe_events(self, subscription: CodexEventSubscription) -> None:
-        self._event_subscribers.discard(subscription)
+            return await rpc.request(method, params, timeout=timeout)
+        except Exception:
+            if not rpc.is_running:
+                self.last_error = rpc.transport_error or "disconnected"
+            raise
 
     async def read_account(self) -> dict[str, Any]:
-        response = await self.request("account/read", {"refreshToken": False})
+        response = await self._request("account/read", {"refreshToken": False})
         return response if isinstance(response, dict) else {}
 
     async def read_rate_limits(self) -> dict[str, Any]:
-        response = await self.request("account/rateLimits/read", {})
+        response = await self._request("account/rateLimits/read", {})
         return response if isinstance(response, dict) else {}
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -239,26 +299,30 @@ class CodexAppServer:
             params: dict[str, Any] = {"includeHidden": False}
             if cursor is not None:
                 params["cursor"] = cursor
-            response = await self.request("model/list", params)
+            response = await self._request("model/list", params)
             if not isinstance(response, dict) or not isinstance(response.get("data"), list):
                 raise CodexUnavailableError("Codex returned an invalid model catalog")
-            models.extend(model for model in response["data"] if isinstance(model, dict))
+            models.extend(item for item in response["data"] if isinstance(item, dict))
             cursor = response.get("nextCursor")
             if not cursor:
                 return models
         raise CodexUnavailableError("Codex model catalog exceeded the supported page limit")
 
-    async def start_thread(
+    async def create_session(
         self,
         cwd: str | Path,
         *,
-        ephemeral: bool = False,
+        role: str = "worker",
+        ephemeral: bool = True,
         approval_policy: str = "never",
         sandbox: str = "workspace-write",
-    ) -> dict[str, Any]:
+    ) -> ManagedSession:
         workdir = _absolute_directory(cwd)
         _validate_thread_policy(approval_policy, sandbox)
-        response = await self.request(
+        if not role or len(role) > 40:
+            raise ValueError("role must be a short non-empty label")
+        config = {"features": {"multi_agent_v2": {"enabled": False}}}
+        response = await self._request(
             "thread/start",
             {
                 "cwd": str(workdir),
@@ -269,44 +333,90 @@ class CodexAppServer:
                 "approvalPolicy": approval_policy,
                 "sandbox": sandbox,
                 "ephemeral": ephemeral,
-                "config": self.native_agent_policy.as_codex_config(),
+                "config": config,
             },
         )
-        self._verify_thread_policy(
+        thread = response.get("thread") if isinstance(response, dict) else None
+        thread_id = thread.get("id") if isinstance(thread, dict) else None
+        if not isinstance(thread_id, str) or not thread_id:
+            raise CodexUnavailableError("Codex did not return a thread identifier")
+        if thread_id in self._sessions:
+            raise CodexUnavailableError(
+                "Codex returned an identifier already owned by this process"
+            )
+        confirmed = _verify_session_policy(
             response,
+            thread_id=thread_id,
+            workspace=workdir,
             approval_policy=approval_policy,
             sandbox=sandbox,
         )
-        thread = response.get("thread") if isinstance(response, dict) else None
-        if isinstance(thread, dict) and isinstance(thread.get("id"), str):
-            self._thread_roots[thread["id"]] = thread["id"]
-        return response
+        session = ManagedSession(
+            session_id=str(uuid.uuid4()),
+            thread_id=thread_id,
+            workspace=workdir,
+            role=role,
+            approval_policy=approval_policy,
+            sandbox=sandbox,
+            ephemeral=ephemeral,
+            delegation_disable_requested=True,
+            process_delegation_disable_flags_requested=self._delegation_disabled_in_command(),
+            model_fallback_disable_requested=True,
+            policy_confirmed=confirmed,
+        )
+        async with self._event_lock:
+            self._sessions[thread_id] = session
+            self._sessions_by_local_id[session.session_id] = session
+            await self._replay_early_events_locked(thread_id, session)
+        return session
 
-    async def resume_thread(self, thread_id: str, cwd: str | Path) -> dict[str, Any]:
-        if not thread_id.strip():
-            raise ValueError("thread_id must not be empty")
-        workdir = _absolute_directory(cwd)
-        response = await self.request(
+    async def start_thread(
+        self,
+        cwd: str | Path,
+        *,
+        ephemeral: bool = False,
+        approval_policy: str = "never",
+        sandbox: str = "workspace-write",
+    ) -> dict[str, Any]:
+        """Compatibility wrapper; the returned thread is registered as owned."""
+        session = await self.create_session(
+            cwd, ephemeral=ephemeral, approval_policy=approval_policy, sandbox=sandbox
+        )
+        return {"thread": {"id": session.thread_id}, "session_id": session.session_id}
+
+    async def resume_session(self, thread_id: str) -> ManagedSession:
+        session = self._owned_session(thread_id)
+        if session.start_uncertain:
+            raise TurnStartAmbiguousError("reconcile the pending turn before resuming this session")
+        response = await self._request(
             "thread/resume",
             {
-                "threadId": thread_id,
-                "cwd": str(workdir),
-                "runtimeWorkspaceRoots": [str(workdir)],
+                "threadId": session.thread_id,
+                "cwd": str(session.workspace),
+                "runtimeWorkspaceRoots": [str(session.workspace)],
                 "model": CODEX_MODEL,
                 "serviceTier": STANDARD_SERVICE_TIER,
-                "approvalPolicy": "never",
-                "sandbox": "workspace-write",
+                "approvalPolicy": session.approval_policy,
+                "sandbox": session.sandbox,
             },
         )
-        self._verify_thread_policy(
+        confirmed = _verify_session_policy(
             response,
-            approval_policy="never",
-            sandbox="workspace-write",
+            thread_id=session.thread_id,
+            workspace=session.workspace,
+            approval_policy=session.approval_policy,
+            sandbox=session.sandbox,
         )
-        thread = response.get("thread") if isinstance(response, dict) else None
-        if isinstance(thread, dict) and isinstance(thread.get("id"), str):
-            self._thread_roots[thread["id"]] = thread["id"]
-        return response
+        session.policy_confirmed = confirmed
+        session.process_delegation_disable_flags_requested = self._delegation_disabled_in_command()
+        return session
+
+    async def resume_thread(self, thread_id: str, cwd: str | Path | None = None) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        if cwd is not None and _absolute_directory(cwd) != session.workspace:
+            raise SessionPolicyError("thread resume workspace differs from its owned workspace")
+        resumed = await self.resume_session(thread_id)
+        return {"thread": {"id": resumed.thread_id}, "session_id": resumed.session_id}
 
     async def start_turn(
         self,
@@ -314,51 +424,272 @@ class CodexAppServer:
         prompt: str,
         *,
         effort: str,
-        approval_policy: str = "never",
+        approval_policy: str | None = None,
     ) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        if not session.policy_confirmed or not session.delegation_disable_requested:
+            raise SessionPolicyError(
+                "session policy is not confirmed or delegation is not disabled"
+            )
+        if not session.event_continuity_valid:
+            raise SessionPolicyError("session event continuity needs state reconciliation")
         if effort not in ALLOWED_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {effort}")
-        _validate_approval_policy(approval_policy)
-        if not thread_id.strip() or not prompt.strip():
-            raise ValueError("thread_id and prompt must not be empty")
-        params: dict[str, Any] = {
-            "threadId": thread_id,
-            "input": [{"type": "text", "text": prompt}],
-            "model": CODEX_MODEL,
-            "effort": effort,
-            "serviceTierForTurn": STANDARD_SERVICE_TIER,
-            "approvalPolicy": approval_policy,
-        }
-        response = await self.request("turn/start", params)
-        return response if isinstance(response, dict) else {}
+        if approval_policy is not None and approval_policy != session.approval_policy:
+            raise SessionPolicyError(
+                "turn approval policy differs from the authorized session policy"
+            )
+        if not prompt.strip():
+            raise ValueError("prompt must not be empty")
+        await self._assert_inference_preconditions(effort)
+        async with session.turn_lock:
+            if session.start_uncertain:
+                raise TurnStartAmbiguousError("a prior turn start has an unresolved outcome")
+            if session.active_turn_id is not None:
+                active = session.turns.get(session.active_turn_id)
+                if active is not None and active.status == "inProgress":
+                    raise SessionPolicyError("session already has an active turn")
+            baseline = await self._read_thread(thread_id)
+            _validate_read_thread(baseline, session)
+            known_ids = _turn_ids(baseline)
+            unknown_active_turn = any(
+                isinstance(item, dict)
+                and item.get("status") == "inProgress"
+                and item.get("id") not in session.turns
+                for item in baseline["thread"].get("turns", [])
+            )
+            if unknown_active_turn or (
+                session.ephemeral
+                and _thread_state(baseline) == "active"
+                and session.active_turn_id is None
+            ):
+                session.start_uncertain = True
+                raise TurnStartAmbiguousError(
+                    "thread has unowned active work; reconcile before starting"
+                )
+            try:
+                await asyncio.wait_for(
+                    self._turn_slots.acquire(), timeout=self.turn_slot_timeout
+                )
+            except TimeoutError as exc:
+                raise SessionPolicyError(
+                    "the managed turn concurrency limit is currently full"
+                ) from exc
+            session.turn_slot_held = True
+            client_message_id = str(uuid.uuid4())
+            params = {
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": prompt}],
+                "model": CODEX_MODEL,
+                "effort": effort,
+                "serviceTierForTurn": STANDARD_SERVICE_TIER,
+                "approvalPolicy": session.approval_policy,
+                "clientUserMessageId": client_message_id,
+            }
+            session.starting_turn = True
+            try:
+                response = await self._request(
+                    "turn/start", params, timeout=self.turn_start_timeout
+                )
+            except (JsonRpcTimeoutError, JsonRpcTransportError) as exc:
+                session.starting_turn = False
+                session.start_uncertain = True
+                session.pending_baseline_turn_ids = known_ids
+                await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
+                raise TurnStartAmbiguousError(
+                    "turn/start transport ended ambiguously; outcome was reconciled and not retried"
+                ) from exc
+            except JsonRpcError:
+                session.starting_turn = False
+                self._release_turn_slot(session)
+                raise
+            turn = response.get("turn") if isinstance(response, dict) else None
+            turn_id = turn.get("id") if isinstance(turn, dict) else None
+            status = turn.get("status") if isinstance(turn, dict) else None
+            if not isinstance(turn_id, str) or status not in {"inProgress", *TERMINAL_TURN_STATES}:
+                session.starting_turn = False
+                session.start_uncertain = True
+                raise TurnStartAmbiguousError("Codex returned an invalid turn start response")
+            if turn_id in session.turns:
+                session.starting_turn = False
+                session.start_uncertain = True
+                raise TurnStartAmbiguousError("Codex reused a turn identifier")
+            record = ManagedTurn(
+                turn_id=turn_id,
+                client_user_message_id=client_message_id,
+                requested_effort=effort,
+                status=status,
+            )
+            session.turns[turn_id] = record
+            session.active_turn_id = turn_id if status == "inProgress" else None
+            await self._replay_early_turn_events(session, turn_id)
+            session.starting_turn = False
+            if record.status in TERMINAL_TURN_STATES:
+                self._release_turn_slot(session)
+            return {
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "status": record.status,
+                "requested_model": CODEX_MODEL,
+                "requested_effort": effort,
+                "effective_effort_confirmed": False,
+                "service_tier": STANDARD_SERVICE_TIER,
+            }
 
-    async def interrupt_turn(self, thread_id: str, turn_id: str) -> dict[str, Any]:
-        if not thread_id.strip() or not turn_id.strip():
-            raise ValueError("thread_id and turn_id must not be empty")
-        response = await self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
-        return response if isinstance(response, dict) else {}
-
-    async def read_thread_status(self, thread_id: str) -> dict[str, Any]:
-        if not thread_id.strip():
-            raise ValueError("thread_id must not be empty")
-        response = await self.request(
-            "thread/read",
-            {"threadId": thread_id, "includeTurns": True},
+    async def interrupt_turn(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        turn = session.turns.get(turn_id)
+        if turn is None:
+            raise SessionOwnershipError("turn is not owned by this Agent Studio session")
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        if turn.status in TERMINAL_TURN_STATES:
+            read = await self._read_thread(thread_id)
+            observed = _turn_status(read, turn_id)
+            return _cancel_result(
+                turn,
+                observed,
+                event_required=True,
+                thread_state=_thread_state(read),
+                ephemeral=session.ephemeral,
+            )
+        response = await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+        accepted = isinstance(response, dict)
+        deadline = asyncio.get_running_loop().time() + timeout
+        async with session.state_condition:
+            while not turn.terminal_event_seen and session.event_continuity_valid:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(session.state_condition.wait(), remaining)
+                except TimeoutError:
+                    break
+        read_status: str | None = None
+        thread_state: str | None = None
+        try:
+            read = await self._read_thread(thread_id)
+            read_status = _turn_status(read, turn_id)
+            thread_state = _thread_state(read)
+            _validate_read_thread(read, session)
+        except CodexUnavailableError, SessionPolicyError:
+            pass
+        if read_status in TERMINAL_TURN_STATES:
+            turn.status = read_status
+            self._release_turn_slot(session)
+            if session.active_turn_id == turn_id:
+                session.active_turn_id = None
+        target_not_active = read_status in TERMINAL_TURN_STATES or (
+            session.ephemeral and thread_state == "idle"
         )
-        thread = response.get("thread") if isinstance(response, dict) else None
-        if not isinstance(thread, dict):
-            raise CodexUnavailableError("Codex returned an invalid thread status")
-        status = thread.get("status")
-        turn_statuses = [
-            turn.get("status")
-            for turn in thread.get("turns", [])
-            if isinstance(turn, dict) and isinstance(turn.get("status"), str)
-        ]
+        if target_not_active and session.active_turn_id == turn_id:
+            session.active_turn_id = None
+            if turn.status == "inProgress" and not turn.terminal_event_seen:
+                turn.status = "terminalUnknown"
+        if not (turn.terminal_event_seen and target_not_active):
+            session.event_continuity_valid = False
+            for subscription in tuple(session.subscribers):
+                subscription.invalidate(
+                    "cancellation lacks matching terminal event; reconcile state"
+                )
         return {
-            "thread_id": thread.get("id"),
-            "thread_status": status if isinstance(status, dict) else None,
-            "turn_statuses": turn_statuses,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "interrupt_request_accepted": accepted,
+            "terminal_event_seen": turn.terminal_event_seen,
+            "terminal_status": turn.status if turn.status in TERMINAL_TURN_STATES else None,
+            "thread_read_status": read_status,
+            "thread_status": thread_state,
+            "target_turn_not_active": target_not_active,
+            "confirmed": (
+                accepted
+                and turn.terminal_event_seen
+                and turn.status == "interrupted"
+                and target_not_active
+                and (session.ephemeral or read_status == "interrupted")
+            ),
         }
+
+    async def session_status(self, thread_id: str) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        response = await self._read_thread(thread_id)
+        _validate_read_thread(response, session)
+        thread = response["thread"]
+        turns = thread.get("turns", [])
+        statuses: list[dict[str, Any]] = []
+        for item in turns:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            status = item.get("status")
+            statuses.append({"turn_id": item["id"], "status": status})
+            record = session.turns.get(item["id"])
+            if record and isinstance(status, str) and status in TERMINAL_TURN_STATES:
+                record.status = status
+                self._release_turn_slot(session)
+                if session.active_turn_id == item["id"]:
+                    session.active_turn_id = None
+            elif status == "inProgress" and record is None:
+                session.start_uncertain = True
+                session.active_turn_id = item["id"]
+        if session.ephemeral and not turns:
+            statuses = [
+                {"turn_id": item.turn_id, "status": item.status} for item in session.turns.values()
+            ]
+            state = _thread_state(response)
+            if state == "active" and session.active_turn_id is None:
+                session.start_uncertain = True
+            elif state == "idle" and session.active_turn_id is not None:
+                active = session.turns.get(session.active_turn_id)
+                if active is not None and active.status == "inProgress":
+                    active.status = "terminalUnknown"
+                    session.active_turn_id = None
+                    session.event_continuity_valid = False
+                    self._release_turn_slot(session)
+        return {
+            "session_id": session.session_id,
+            "thread_id": thread_id,
+            "role": session.role,
+            "workspace": str(session.workspace),
+            "thread_status": thread.get("status"),
+            "turns": statuses,
+            "active_turn_id": session.active_turn_id,
+            "event_continuity_valid": session.event_continuity_valid,
+            "execution_policy_confirmed": session.policy_confirmed,
+            "delegation_disable_requested": session.delegation_disable_requested,
+            "native_delegation_disable_confirmed": False,
+            "native_delegation_behavior_tested": False,
+            "process_delegation_disable_flags_requested": (
+                session.process_delegation_disable_flags_requested
+            ),
+            "model_fallback_disable_requested": session.model_fallback_disable_requested,
+            "model_fallback_disable_confirmed": False,
+        }
+
+    def subscribe_events(self, thread_id: str) -> CodexEventSubscription:
+        session = self._owned_session(thread_id)
+        subscription = CodexEventSubscription(thread_id, queue_size=self.session_queue_size)
+        session.subscribers.add(subscription)
+        if session.awaiting_first_subscriber:
+            session.awaiting_first_subscriber = False
+            while session.pre_subscription_events:
+                subscription.publish(session.pre_subscription_events.popleft())
+        if not session.event_continuity_valid:
+            subscription.invalidate("session event continuity needs reconciliation")
+        return subscription
+
+    def unsubscribe_events(self, subscription: CodexEventSubscription) -> None:
+        session = self._sessions.get(subscription.root_thread_id)
+        if session is not None:
+            session.subscribers.discard(subscription)
+
+    async def next_event(self, *, timeout: float | None = None) -> JsonRpcNotification:
+        return await self._global_events.next_event(timeout=timeout)
 
     async def stream_turn_events(
         self,
@@ -368,7 +699,6 @@ class CodexAppServer:
         stop_when: Callable[[JsonRpcNotification], bool] | None = None,
         timeout: float | None = None,
     ) -> list[str]:
-        """Deliver events in arrival order until a predicate matches or the stream ends."""
         methods: list[str] = []
         subscription = self.subscribe_events(root_thread_id)
         try:
@@ -381,6 +711,218 @@ class CodexAppServer:
         finally:
             self.unsubscribe_events(subscription)
 
+    async def read_thread_status(self, thread_id: str) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        response = await self._read_thread(thread_id)
+        _validate_read_thread(response, session)
+        thread = response["thread"]
+        thread_turns = thread.get("turns", [])
+        if session.ephemeral and not thread_turns:
+            turn_statuses = [
+                {"turn_id": item.turn_id, "status": item.status} for item in session.turns.values()
+            ]
+        else:
+            turn_statuses = [
+                {"turn_id": item["id"], "status": item.get("status")}
+                for item in thread_turns
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            ]
+        return {
+            "thread_id": thread_id,
+            "thread_status": thread.get("status")
+            if isinstance(thread.get("status"), dict)
+            else None,
+            "turn_statuses": turn_statuses,
+        }
+
+    async def reconcile_session(self, thread_id: str) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        response = await self._read_thread(thread_id)
+        _validate_read_thread(response, session)
+        thread = response["thread"]
+        known: set[str] = set()
+        for item in thread.get("turns", []):
+            if not isinstance(item, dict):
+                continue
+            turn_id, status = item.get("id"), item.get("status")
+            if not isinstance(turn_id, str) or not isinstance(status, str):
+                continue
+            known.add(turn_id)
+            record = session.turns.get(turn_id)
+            if record is not None and status in TERMINAL_TURN_STATES:
+                record.status = status
+                self._release_turn_slot(session)
+                if session.active_turn_id == turn_id:
+                    session.active_turn_id = None
+            elif status == "inProgress" and record is None:
+                session.start_uncertain = True
+                session.active_turn_id = turn_id
+        if session.ephemeral:
+            self._resolve_ambiguous_start_from_events(session)
+            state = _thread_state(response)
+            if state == "idle" and session.active_turn_id is not None:
+                active = session.turns.get(session.active_turn_id)
+                if active is not None and active.status == "inProgress":
+                    active.status = "terminalUnknown"
+                    session.active_turn_id = None
+                    self._release_turn_slot(session)
+            elif state == "active" and session.active_turn_id is None:
+                session.start_uncertain = True
+        if (
+            not session.ephemeral
+            and session.start_uncertain
+            and session.pending_baseline_turn_ids is not None
+        ):
+            new_turns = [
+                item
+                for item in thread.get("turns", [])
+                if isinstance(item, dict)
+                and item.get("id") not in session.pending_baseline_turn_ids
+            ]
+            if len(new_turns) == 1:
+                item = new_turns[0]
+                turn_id, status = item.get("id"), item.get("status")
+                if isinstance(turn_id, str) and isinstance(status, str):
+                    session.turns[turn_id] = ManagedTurn(turn_id, "reconciled", "unknown", status)
+                    session.active_turn_id = turn_id if status == "inProgress" else None
+                    if status in TERMINAL_TURN_STATES:
+                        self._release_turn_slot(session)
+                    session.start_uncertain = False
+                    session.pending_baseline_turn_ids = None
+        session.event_continuity_valid = True
+        for subscriber in tuple(session.subscribers):
+            subscriber.reset_after_reconciliation()
+        return await self.session_status(thread_id)
+
+    async def _read_thread(self, thread_id: str) -> dict[str, Any]:
+        session = self._owned_session(thread_id)
+        params: dict[str, Any] = {"threadId": thread_id}
+        # Codex 0.175 rejects includeTurns for ephemeral threads; their terminal
+        # state is reconciled from turn/completed plus the thread-level active/idle status.
+        if not session.ephemeral:
+            params["includeTurns"] = True
+        response = await self._request("thread/read", params)
+        if not isinstance(response, dict) or not isinstance(response.get("thread"), dict):
+            raise CodexUnavailableError("Codex returned an invalid thread status")
+        if response["thread"].get("id") != thread_id:
+            raise SessionPolicyError("Codex returned a different thread identity")
+        return response
+
+    def _resolve_ambiguous_start_from_events(self, session: ManagedSession) -> None:
+        candidates: dict[str, tuple[str, bool]] = {}
+        for event in session.pending_turn_events:
+            params = event.params if isinstance(event.params, dict) else {}
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            turn_id = turn.get("id")
+            if not isinstance(turn_id, str) or turn_id in session.turns:
+                continue
+            status = turn.get("status")
+            if not isinstance(status, str):
+                status = "inProgress" if event.method == "turn/started" else "unknown"
+            candidates[turn_id] = (status, event.method == "turn/completed")
+        if len(candidates) != 1:
+            return
+        turn_id, (status, terminal_event_seen) = next(iter(candidates.items()))
+        client_message_id = session.pending_client_message_id or "reconciled"
+        session.turns[turn_id] = ManagedTurn(
+            turn_id,
+            client_message_id,
+            "unknown",
+            status,
+            terminal_event_seen=terminal_event_seen,
+        )
+        session.active_turn_id = turn_id if status == "inProgress" else None
+        if terminal_event_seen:
+            self._release_turn_slot(session)
+        session.start_uncertain = False
+        session.pending_baseline_turn_ids = None
+        session.pending_client_message_id = None
+
+    async def _assert_inference_preconditions(self, effort: str) -> None:
+        account_response = await self._request("account/read", {"refreshToken": False})
+        account = account_response.get("account") if isinstance(account_response, dict) else None
+        if not isinstance(account, dict) or account.get("type") != "chatgpt":
+            raise SessionPolicyError("inference requires the existing ChatGPT account session")
+
+        limits = await self._request("account/rateLimits/read", {})
+        if not isinstance(limits, dict) or limits.get("ordinaryUsageAllowed") is not True:
+            raise SessionPolicyError("Codex ordinary usage is not currently authorized")
+        by_id = limits.get("rateLimitsByLimitId")
+        snapshot = by_id.get("codex") if isinstance(by_id, dict) else limits.get("rateLimits")
+        if not isinstance(snapshot, dict):
+            raise SessionPolicyError("Codex quota snapshot is unavailable")
+        quota_windows = [
+            window
+            for key in ("primary", "secondary")
+            if isinstance((window := snapshot.get(key)), dict)
+            and window.get("windowDurationMins") in {300, 10080}
+        ]
+        durations = {window.get("windowDurationMins") for window in quota_windows}
+        if not {300, 10080}.issubset(durations):
+            raise SessionPolicyError("five-hour and weekly Codex quota windows are required")
+        if any(
+            not isinstance(window.get("usedPercent"), int)
+            or isinstance(window.get("usedPercent"), bool)
+            or not 0 <= window["usedPercent"] < 100
+            for window in quota_windows
+        ):
+            raise SessionPolicyError("Codex quota windows do not show remaining ordinary capacity")
+
+        models = await self.list_models()
+        model = next((item for item in models if item.get("model") == CODEX_MODEL), None)
+        if not isinstance(model, dict) or model.get("hidden", False):
+            raise SessionPolicyError("GPT-6 Luna is not available in the Codex catalog")
+        efforts = {
+            item.get("reasoningEffort")
+            for item in model.get("supportedReasoningEfforts", [])
+            if isinstance(item, dict)
+        }
+        if effort not in efforts:
+            raise SessionPolicyError("requested reasoning effort is not available for GPT-6 Luna")
+        if not self._global_events.continuity_valid:
+            self._global_events.reset_after_reconciliation()
+            if self.last_error == "global_event_stream_invalidated":
+                self.last_error = None
+
+    async def _reconcile_ambiguous_start(
+        self, session: ManagedSession, known_ids: set[str], client_message_id: str
+    ) -> None:
+        session.pending_client_message_id = client_message_id
+        session.pending_baseline_turn_ids = known_ids
+        try:
+            response = await self._read_thread(session.thread_id)
+        except Exception:
+            if session.ephemeral:
+                self._resolve_ambiguous_start_from_events(session)
+            return
+        thread = response.get("thread", {})
+        turns = thread.get("turns", [])
+        matching = [
+            item for item in turns if isinstance(item, dict) and item.get("id") not in known_ids
+        ]
+        if len(matching) == 1:
+            item = matching[0]
+            turn_id, status = item.get("id"), item.get("status")
+            if isinstance(turn_id, str) and isinstance(status, str):
+                session.turns[turn_id] = ManagedTurn(
+                    turn_id,
+                    client_message_id,
+                    "unknown",
+                    status,
+                    terminal_event_seen=False,
+                )
+                session.active_turn_id = turn_id if status == "inProgress" else None
+                if status in TERMINAL_TURN_STATES:
+                    self._release_turn_slot(session)
+                session.start_uncertain = False
+                session.pending_baseline_turn_ids = None
+                # The start outcome is reconciled, but no second turn may begin until
+                # the caller has observed the existing turn or explicitly reconciled.
+        elif not any(isinstance(item, dict) and item.get("id") not in known_ids for item in turns):
+            session.start_uncertain = True
+        if session.ephemeral:
+            self._resolve_ambiguous_start_from_events(session)
+
     async def _dispatch_events(self) -> None:
         rpc = self._rpc
         if rpc is None:
@@ -388,57 +930,274 @@ class CodexAppServer:
         try:
             while True:
                 event = await rpc.next_notification()
-                root_id = self._root_for_event(event)
-                if self._all_events.full():
-                    self._all_events.get_nowait()
-                self._all_events.put_nowait(event)
-                for subscriber in tuple(self._event_subscribers):
-                    if root_id is None or root_id == subscriber.root_thread_id:
-                        subscriber.publish(event)
+                async with self._event_lock:
+                    thread_id = _event_thread_id(event)
+                    if thread_id is None:
+                        if event.method.startswith(GLOBAL_METHOD_PREFIXES):
+                            if not self._global_events.publish(event):
+                                self.last_error = "global_event_stream_invalidated"
+                            continue
+                        if len(self._unmatched_events) >= self.max_unmatched_events:
+                            self._invalidate_all("unmatched event buffer overflowed")
+                            self.last_error = "event_dispatch_invalidated"
+                            continue
+                        self._unmatched_events.append(event)
+                        continue
+                    session = self._sessions.get(thread_id)
+                    if session is None:
+                        parent_id = _event_parent_thread_id(event)
+                        parent = self._sessions.get(parent_id) if parent_id else None
+                        if parent is not None and event.method == "thread/started":
+                            parent.event_continuity_valid = False
+                            for subscription in tuple(parent.subscribers):
+                                subscription.invalidate(
+                                    "unmanaged child session observed; reconcile before continuing"
+                                )
+                        if len(self._unmatched_events) >= self.max_unmatched_events:
+                            self._invalidate_all("unmatched event buffer overflowed")
+                            self.last_error = "event_dispatch_invalidated"
+                        else:
+                            self._unmatched_events.append(event)
+                        continue
+                    await self._route_session_event(session, event)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            return
+        except Exception as exc:
+            self.last_error = _safe_error_message(exc)
+            self._invalidate_all("event dispatcher failed; reconcile session state")
 
-    def _root_for_event(self, event: JsonRpcNotification) -> str | None:
-        params = event.params
-        if not isinstance(params, dict):
-            return None
-        thread = params.get("thread")
-        if event.method == "thread/started" and isinstance(thread, dict):
-            thread_id = thread.get("id")
-            parent_id = thread.get("parentThreadId")
-            if isinstance(thread_id, str):
-                if isinstance(parent_id, str):
-                    root_id = self._thread_roots.get(parent_id, parent_id)
-                else:
-                    root_id = thread_id
-                self._thread_roots[thread_id] = root_id
-                return root_id
-        thread_id = params.get("threadId")
-        if not isinstance(thread_id, str) and isinstance(thread, dict):
-            thread_id = thread.get("id")
-        if isinstance(thread_id, str):
-            return self._thread_roots.get(thread_id, thread_id)
-        return None
-
-    @staticmethod
-    def _verify_thread_policy(
-        response: Any,
-        *,
-        approval_policy: str,
-        sandbox: str,
+    async def _route_session_event(
+        self, session: ManagedSession, event: JsonRpcNotification
     ) -> None:
-        if not isinstance(response, dict) or response.get("model") != CODEX_MODEL:
-            raise CodexUnavailableError("Codex did not confirm the requested model for the thread")
-        if response.get("approvalPolicy") != approval_policy:
-            raise CodexUnavailableError("Codex did not confirm the requested approval policy")
-        policy = response.get("sandbox")
-        expected_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[
-            sandbox
-        ]
-        if not isinstance(policy, dict) or policy.get("type") != expected_type:
-            raise CodexUnavailableError("Codex did not confirm the requested workspace sandbox")
+        params = event.params if isinstance(event.params, dict) else {}
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+        turn_id = turn.get("id")
+        if (
+            isinstance(turn_id, str)
+            and turn_id not in session.turns
+            and event.method in {"turn/started", "turn/completed"}
+        ):
+            if not (session.starting_turn or session.start_uncertain):
+                session.event_continuity_valid = False
+                for subscription in tuple(session.subscribers):
+                    subscription.invalidate(
+                        "unknown turn event observed; reconcile before continuing"
+                    )
+            elif len(session.pending_turn_events) >= 64:
+                session.event_continuity_valid = False
+                for subscription in tuple(session.subscribers):
+                    subscription.invalidate("turn event buffer overflowed before turn registration")
+            else:
+                session.pending_turn_events.append(event)
+        if isinstance(turn_id, str) and turn_id in session.turns:
+            record = session.turns[turn_id]
+            status = turn.get("status")
+            if event.method == "turn/completed" and isinstance(status, str):
+                record.status = status
+                record.terminal_event_seen = status in TERMINAL_TURN_STATES
+                if record.terminal_event_seen:
+                    self._release_turn_slot(session)
+                if record.terminal_event_seen and session.active_turn_id == turn_id:
+                    session.active_turn_id = None
+                async with session.state_condition:
+                    session.state_condition.notify_all()
+        if session.awaiting_first_subscriber and session.event_continuity_valid:
+            if len(session.pre_subscription_events) >= self.session_queue_size:
+                session.event_continuity_valid = False
+                session.pre_subscription_events.clear()
+            else:
+                session.pre_subscription_events.append(event)
+        for subscription in tuple(session.subscribers):
+            subscription.publish(event)
+            if not subscription._stream.continuity_valid:
+                session.event_continuity_valid = False
+
+    async def _replay_early_turn_events(self, session: ManagedSession, turn_id: str) -> None:
+        retained: deque[JsonRpcNotification] = deque()
+        while session.pending_turn_events:
+            event = session.pending_turn_events.popleft()
+            params = event.params if isinstance(event.params, dict) else {}
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            if turn.get("id") == turn_id:
+                # The event was already delivered to user subscriptions; update only
+                # the internal turn record to avoid duplicate public delivery.
+                record = session.turns[turn_id]
+                status = turn.get("status")
+                if event.method == "turn/completed" and isinstance(status, str):
+                    record.status = status
+                    record.terminal_event_seen = status in TERMINAL_TURN_STATES
+                    if record.terminal_event_seen:
+                        self._release_turn_slot(session)
+                    if session.active_turn_id == turn_id and record.terminal_event_seen:
+                        session.active_turn_id = None
+                    async with session.state_condition:
+                        session.state_condition.notify_all()
+            else:
+                retained.append(event)
+        session.pending_turn_events = retained
+
+    def _release_turn_slot(self, session: ManagedSession) -> None:
+        if session.turn_slot_held:
+            session.turn_slot_held = False
+            self._turn_slots.release()
+
+    async def _replay_early_events_locked(self, thread_id: str, session: ManagedSession) -> None:
+        retained: deque[JsonRpcNotification] = deque()
+        while self._unmatched_events:
+            event = self._unmatched_events.popleft()
+            if _event_thread_id(event) == thread_id:
+                await self._route_session_event(session, event)
+            else:
+                retained.append(event)
+        self._unmatched_events = retained
+
+    def _invalidate_all(self, reason: str) -> None:
+        self._global_events.invalidate(reason)
+        for session in self._sessions.values():
+            session.event_continuity_valid = False
+            for subscription in tuple(session.subscribers):
+                subscription.invalidate(reason)
+
+    def _owned_session(self, thread_id: str) -> ManagedSession:
+        session = self._sessions.get(thread_id)
+        if session is None:
+            raise SessionOwnershipError("thread is not owned by this Agent Studio process")
+        if not self.connected:
+            raise CodexUnavailableError("Codex App Server transport is unavailable")
+        return session
+
+    def _delegation_disabled_in_command(self) -> bool:
+        return (
+            "--disable" in self.command
+            and "multi_agent_v2" in self.command
+            and "multi_agent" in self.command
+        )
+
+
+def _event_thread_id(event: JsonRpcNotification) -> str | None:
+    params = event.params
+    if not isinstance(params, dict):
+        return None
+    thread_id = params.get("threadId")
+    if isinstance(thread_id, str):
+        return thread_id
+    thread = params.get("thread")
+    if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+        return thread["id"]
+    return None
+
+
+def _event_parent_thread_id(event: JsonRpcNotification) -> str | None:
+    params = event.params
+    if not isinstance(params, dict):
+        return None
+    thread = params.get("thread")
+    if isinstance(thread, dict) and isinstance(thread.get("parentThreadId"), str):
+        return thread["parentThreadId"]
+    return None
+
+
+def _verify_session_policy(
+    response: Any,
+    *,
+    thread_id: str,
+    workspace: Path,
+    approval_policy: str,
+    sandbox: str,
+) -> bool:
+    if not isinstance(response, dict):
+        raise SessionPolicyError("Codex returned an invalid session policy response")
+    thread = response.get("thread")
+    if not isinstance(thread, dict) or thread.get("id") != thread_id:
+        raise SessionPolicyError("Codex did not confirm the requested thread identity")
+    if response.get("model") != CODEX_MODEL or thread.get("model") not in {None, CODEX_MODEL}:
+        raise SessionPolicyError("Codex did not confirm GPT-6 Luna for the session")
+    if response.get("serviceTier") != STANDARD_SERVICE_TIER:
+        raise SessionPolicyError("Codex did not confirm the standard service tier")
+    if response.get("approvalPolicy") != approval_policy:
+        raise SessionPolicyError("Codex did not confirm the authorized approval policy")
+    if response.get("cwd") != str(workspace) or thread.get("cwd") != str(workspace):
+        raise SessionPolicyError("Codex did not confirm the authorized workspace")
+    roots = response.get("runtimeWorkspaceRoots")
+    if not isinstance(roots, list) or str(workspace) not in roots:
+        raise SessionPolicyError("Codex did not confirm the runtime workspace boundary")
+    policy = response.get("sandbox")
+    expected_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
+    if not isinstance(policy, dict) or policy.get("type") != expected_type:
+        raise SessionPolicyError("Codex did not confirm the requested workspace sandbox")
+    if sandbox == "workspace-write":
+        writable_roots = policy.get("writableRoots", [])
+        if not isinstance(writable_roots, list) or any(
+            root != str(workspace) for root in writable_roots
+        ):
+            raise SessionPolicyError(
+                "Codex returned an additional writable root outside the authorized workspace"
+            )
+    if policy.get("networkAccess", False) is not False:
+        raise SessionPolicyError("Codex returned an unauthorized network permission")
+    return True
+
+
+def _validate_read_thread(response: dict[str, Any], session: ManagedSession) -> None:
+    thread = response.get("thread")
+    if not isinstance(thread, dict) or thread.get("id") != session.thread_id:
+        raise SessionPolicyError("Codex returned a different thread identity")
+    if thread.get("model") != CODEX_MODEL:
+        raise SessionPolicyError("session model drifted from GPT-6 Luna")
+    if thread.get("cwd") != str(session.workspace):
+        raise SessionPolicyError("session workspace drifted from its authorization")
+
+
+def _turn_ids(response: dict[str, Any]) -> set[str]:
+    thread = response.get("thread", {})
+    turns = thread.get("turns", []) if isinstance(thread, dict) else []
+    return {
+        item["id"] for item in turns if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+
+
+def _turn_status(response: dict[str, Any], turn_id: str) -> str | None:
+    thread = response.get("thread", {})
+    turns = thread.get("turns", []) if isinstance(thread, dict) else []
+    for item in turns:
+        if isinstance(item, dict) and item.get("id") == turn_id:
+            return item.get("status") if isinstance(item.get("status"), str) else None
+    return None
+
+
+def _cancel_result(
+    turn: ManagedTurn,
+    status: str | None,
+    *,
+    event_required: bool,
+    thread_state: str | None,
+    ephemeral: bool,
+) -> dict[str, Any]:
+    target_not_active = status in TERMINAL_TURN_STATES or (ephemeral and thread_state == "idle")
+    return {
+        "turn_id": turn.turn_id,
+        "interrupt_request_accepted": False,
+        "terminal_event_seen": turn.terminal_event_seen,
+        "terminal_status": turn.status if turn.status in TERMINAL_TURN_STATES else None,
+        "thread_read_status": status,
+        "thread_status": thread_state,
+        "target_turn_not_active": target_not_active,
+        "confirmed": (
+            turn.terminal_event_seen
+            and turn.status == "interrupted"
+            and target_not_active
+            and (ephemeral or status == "interrupted")
+            if event_required
+            else False
+        ),
+    }
+
+
+def _thread_state(response: dict[str, Any]) -> str | None:
+    thread = response.get("thread")
+    status = thread.get("status") if isinstance(thread, dict) else None
+    state = status.get("type") if isinstance(status, dict) else None
+    return state if isinstance(state, str) else None
 
 
 def _absolute_directory(value: str | Path) -> Path:
@@ -449,21 +1208,38 @@ def _absolute_directory(value: str | Path) -> Path:
 
 
 def _validate_thread_policy(approval_policy: str, sandbox: str) -> None:
-    _validate_approval_policy(approval_policy)
-    if sandbox not in {"read-only", "workspace-write"}:
-        raise ValueError("AS.01 supports only read-only or workspace-write sandbox modes")
-
-
-def _validate_approval_policy(approval_policy: str) -> None:
     if approval_policy not in {"never", "on-request"}:
-        raise ValueError("AS.01 supports only 'never' or 'on-request' approval policies")
+        raise ValueError("supported approval policies are 'never' or 'on-request'")
+    if sandbox not in {"read-only", "workspace-write"}:
+        raise ValueError("supported sandbox modes are 'read-only' or 'workspace-write'")
+
+
+def _with_delegation_disabled(command: tuple[str, ...]) -> tuple[str, ...]:
+    result = list(command)
+    executable_is_codex = Path(result[0]).name in {"codex", "codex.exe"}
+    is_app_server = "app-server" in result
+    if executable_is_codex and is_app_server:
+        for feature in ("multi_agent_v2", "multi_agent"):
+            if not _has_disable_flag(result, feature):
+                result.extend(("--disable", feature))
+    return tuple(result)
+
+
+def _has_disable_flag(command: list[str], feature: str) -> bool:
+    return any(
+        command[index] == "--disable" and index + 1 < len(command) and command[index + 1] == feature
+        for index in range(len(command))
+    )
 
 
 def _safe_error_message(error: Exception) -> str:
-    # Do not place child stderr or raw protocol payloads in API-visible errors.
     name = type(error).__name__
     if name in {"JsonRpcTimeoutError", "TimeoutError"}:
-        return "Codex App Server handshake timed out"
+        return "Codex App Server request timed out"
     if name == "FileNotFoundError":
         return "Codex CLI executable was not found"
-    return "Codex App Server could not be started or initialized"
+    if name == "JsonRpcEventOverflowError":
+        return "Codex event stream was invalidated"
+    if name == "JsonRpcProtocolError":
+        return "Codex JSON-RPC protocol failed"
+    return "Codex App Server could not be reached or processed the request"

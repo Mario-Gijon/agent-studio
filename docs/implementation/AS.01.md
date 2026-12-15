@@ -1,138 +1,39 @@
-# AS.01 — Informe técnico
+# AS.01 — Informe de infraestructura
 
-**Resultado: INCOMPLETO.** La infraestructura y las lecturas reales están listas. AS01-AC04 sigue pendiente porque no se demostró una delegación nativa identificable y controlable. La rama se conserva para revisión; no se inicia AS.02.
+**Evaluación actual:** AS.01 y su consolidación AS.01.1 están implementados para revisión externa. La revisión inicial dejó pendiente la operación controlable de turnos; AS.01.1 la resolvió mediante sesiones independientes supervisadas. No se demostró la delegación nativa ni se habilita autonomía. No avanzar a AS.02 hasta recibir autorización.
 
-## 1. Identidad y entorno
+## Alcance y arquitectura
 
-- Repositorio: `Mario-Gijon/agent-studio`.
-- Rama de trabajo: `feat/agent-studio-mvp`; `main` no se modificó.
-- SHA base de `main`: `57e76faac39aa8a558fd037e9de107f8f814c421`.
-- Commit separado de planificación: `551fccf` (`docs: add approved MVP planning`).
-- Planificación original conservada bajo `docs/planning/agent-studio-mvp/`; sin cambios retroactivos.
-- Codex CLI y App Server: `0.175.0`.
-- Python `3.14.10`; `uv 0.13.12`; dependencias aisladas en `backend/.venv/`.
-- Node `26.15.0`; npm `11.21.3`. El objetivo documentado era Node `22.22.3`; se comprobó el frontend con la versión presente, dentro del rango declarado por el proyecto. Es una desviación pendiente de normalizar en otra sesión.
-- Vite seleccionó `127.0.0.1:5174` al encontrar el puerto `5173` ocupado. Los servicios propios se cerraron al acabar; no se terminaron procesos preexistentes.
+- FastAPI local en `127.0.0.1`, React/TypeScript/Vite y adaptador JSON-RPC por stdio para un proceso App Server propio. Codex CLI/App Server `0.175.0`, Python `3.14.10`; dependencias aisladas y versionadas.
+- Las lecturas de salud, cuenta, catálogo y cuotas no inician inferencia. Se reutiliza autenticación ChatGPT; no se usan API keys ni proveedores adicionales. Las respuestas de diagnóstico son sanitizadas.
+- Codex sigue siendo el runtime. Agent Studio registra sesiones y turnos propios, identidad local, workspace y política explícita. El backend controla concurrencia global (máximo inicial de dos turnos), atribución de eventos, interrupción y reconciliación. Las operaciones sobre IDs no registrados se rechazan.
+- El contrato 0.175.0 selecciona Luna, tier estándar y permisos/sandbox de workspace. `turn/start` no confirma el esfuerzo efectivo. `thread/resume` no expone un parámetro de fallback; el fallback se solicita al crear hilo, no se declara confirmado.
+- La alternativa supervisada evita depender de delegación nativa. No implementa motor autónomo, persistencia definitiva, roles/handoffs finales, presupuestos completos ni recuperación entre reinicios.
 
-## 2. Infraestructura y arquitectura
+## Evidencia y validaciones
 
-```text
-frontend/  React + TypeScript + Vite
-    │ proxy local /api y /health
-    ▼
-backend/   FastAPI en 127.0.0.1:8000
-    │ servicio de diagnóstico / adaptador de dominio
-    ▼
-CodexAppServer ── JSON-RPC asíncrono por stdio ── proceso propio de Codex
-```
+La evidencia de la revisión inicial y la prueba real supervisada se resumen en [AS.01.1.md](AS.01.1.md). Esta última usó dos sesiones/workspaces temporales y dos turnos nuevos de Luna con esfuerzo bajo: una escritura completada y una escritura seguida de interrupción confirmada por evento terminal del turno objetivo y estado real `idle`. La sesión restante no fue afectada. Ambos recursos propios se cerraron y no se guardaron datos privados de cuenta o cuota.
 
-- `backend/src/agent_studio/codex/rpc.py`: proceso hijo, handshake del transporte, IDs correlacionados, respuestas intercaladas, notificaciones, solicitudes entrantes, timeout, desconexión y cierre controlado.
-- `backend/src/agent_studio/codex/app_server.py`: adaptador de dominio con versión fijada, lectura de cuenta/catálogo/cuotas, sesiones, turnos, eventos y política por hilo.
-- `backend/src/agent_studio/codex/service.py`: conversión a respuestas sanitizadas.
-- `backend/src/agent_studio/api.py`: `/health`, `/api/v1/codex/status`, `/api/v1/codex/models` y `/api/v1/codex/quotas`.
-- `frontend/src/`: panel oscuro morado/gris/blanco con estados reales, carga, error y actualización manual. No es la UI final de AS.06.
-- `.gitignore`, `AGENTS.md`, lockfiles y scripts `scripts/dev.sh` / `scripts/check.sh` completan el arranque y mantenimiento.
+La función nativa `multi_agent_v2` se solicita desactivada mediante flags del proceso App Server y configuración por hilo; el CLI confirmó los flags y reportó ambas funciones como desactivadas. El servidor no devuelve confirmación efectiva por hilo y no se probó conductualmente que el modelo no pueda crear agentes. Por ello, la autonomía permanece bloqueada.
 
-El backend inicia solo su proceso App Server stdio, valida CLI `0.175.0` y no se conecta a otras sesiones. La API enlaza a loopback. Las lecturas de cuenta, modelos y cuotas no llaman `turn/start`; no hay API key, Fast, proveedor adicional ni cambio de configuración global.
+## Criterios originales de AS.01
 
-## 3. API de diagnóstico
-
-| Ruta | Resultado | Origen Codex |
+| Criterio | Evaluación actual | Evidencia / límite |
 |---|---|---|
-| `GET /health` | Salud del backend | Ninguno |
-| `GET /api/v1/codex/status` | Conexión, versiones y estado/proveedor/plan sanitizados | `account/read` |
-| `GET /api/v1/codex/models` | GPT-6 Luna, disponibilidad, esfuerzo permitido y metadatos de catálogo | `model/list` |
-| `GET /api/v1/codex/quotas` | Permiso de uso ordinario, ventanas de cinco horas/semanal, porcentajes y reinicios | `account/rateLimits/read` |
+| AS01-AC01 | **Cumplido** | Arranque reproducible, backend local, `/health` y diagnóstico real; detalles y comandos en README/AS.01.1. |
+| AS01-AC02 | **Cumplido** | Cuenta ChatGPT, catálogo Luna y cuotas reales; lecturas sin turnos de inferencia y sin persistir identificadores/secretos. |
+| AS01-AC03 | **Cumplido** | Pruebas simuladas de handshake, concurrencia, intercalado, solicitudes entrantes, errores, timeout, desconexión, overflow, limpieza y sanitización. |
+| AS01-AC04 | **Cumplido con alternativa supervisada** | Dos sesiones reales independientes, resultados atribuibles y cancelación comprobada. La delegación nativa no quedó demostrada; la autonomía sigue bloqueada. |
+| AS01-AC05 | **Cumplido** | Estrategia supervisada justificada, compatible con arquitectura aprobada; sin framework externo ni cambios globales. |
+| AS01-AC06 | **Cumplido** | Véase el resultado vigente de `./scripts/check.sh` en [AS.01.1.md](AS.01.1.md). |
 
-No se guardaron identificadores de cuenta, emails, credenciales, payloads de autenticación ni porcentajes personales en Git o en este informe.
+## Entorno, riesgos y continuidad
 
-## 4. Integración real con Codex
+- Node `22.22.3` no estaba disponible en los entornos aislados existentes; no se instaló. Se validó el frontend con Node `26.15.0` / npm `11.21.3` y se conserva la desviación documentada.
+- El registro de sesiones es en memoria y solo autoriza operaciones para IDs creados/reanudados por el proceso actual. No permite recuperación tras reiniciar Agent Studio.
+- No se implementó profundidad lógica del orquestador. Las restricciones del proceso/feature no prueban comportamiento del modelo; bloquear autonomía hasta verificar control técnico suficiente.
+- Responsabilidades futuras: AS.03 (roles y handoffs), AS.04 (presupuesto, persistencia y recuperación), AS.05 (supervisor y motor autorizado), AS.07 (UI/streaming) y AS.08 (continuidad, compactación e informes objetivos). Ver [AS.01.1.md](AS.01.1.md) y el registro de decisiones.
 
-La capa interna implementa handshake y consultas, `thread/start`, `thread/resume`, `turn/start`, `turn/interrupt`, `thread/read` y suscripciones de eventos. Los parámetros usan los esquemas v2 generados localmente para Codex 0.175.0. El transporte acepta la omisión de `jsonrpc` que usa realmente esta versión.
+## Git
 
-Los hilos nuevos fijan Luna y `allowProviderModelFallback: false`; los hilos reanudados seleccionan Luna explícitamente y deben devolverlo para superar la validación. El contrato de `thread/resume` 0.175.0 no incluye un parámetro de fallback. Ambas operaciones fijan tier, aprobación, sandbox y workspace raíz. Los turnos fijan esfuerzo y `serviceTierForTurn: "default"` (estándar). Una creación efímera sin turno confirmó `gpt-6-luna`, tier `default`, `approvalPolicy: "never"` y sandbox `workspaceWrite`. La respuesta de `turn/start` devuelve el turno, pero no confirma de forma separada el esfuerzo efectivo o tier del turno; esos valores se registran como solicitados, no confirmados.
-
-No se exponen operaciones de ejecución desde el navegador en AS.01.
-
-## 5. Capacidades nativas y evidencia
-
-| Capacidad | Estado | Evidencia o límite |
-|---|---|---|
-| App Server, ChatGPT autenticado, Luna visible y cuota ordinaria | **Verificada** | Lecturas reales de diagnóstico; ambos periodos estuvieron presentes y el uso ordinario estaba permitido. Los valores concretos se excluyen del informe. |
-| Luna no predeterminado y tier estándar | **Verificada** | El catálogo indicó que Luna no era el predeterminado; `thread/start` devolvió Luna y `serviceTier: default`. `turn/start` solicita tier estándar. |
-| Inicio de sesión efímera | **Verificada** | `thread/start` con `ephemeral: true`, en repositorios temporales. |
-| Escritura dentro del workspace sin confirmación rutinaria | **Verificada para el hilo raíz** | `root-authorized.txt` apareció con el contenido esperado bajo `workspace-write` y `approvalPolicy: never`. No prueba aislamiento frente a instrucciones del modelo fuera del sandbox. |
-| Interrumpir hilo raíz | **Verificada parcialmente** | `turn/interrupt` fue aceptado en la ejecución de baja y alta razón. No se confirmó el estado terminal mediante `thread/read`. |
-| Delegación nativa v2 a un hijo | **No verificada** | Con esfuerzo `low`, el archivo asignado al hijo apareció, pero no se identificó un evento `thread/started` cuyo `parentThreadId` fuese el hilo raíz; no puede atribuirse el archivo a un hijo. Con esfuerzo `high`, tampoco hubo hilo hijo ni archivo delegado. No se repitió con `xhigh`/`ultra`. |
-| Perfil y esfuerzo efectivos del hijo | **Pendiente** | La configuración por hilo fija defaults del hijo y declara el perfil `implementer`, pero no se observó un hijo que permitiera comprobar los valores efectivos. |
-| Limitar profundidad en multi-agent v2 | **No soportado por el ajuste examinado** | En 0.175.0 `agents.max_depth` es de v1 e ignorado por v2. Una descripción de rol no es un límite técnico. |
-| Concurrencia nativa por sesión | **Documentada/configurada, no probada en ejecución** | Se pasa `features.multi_agent_v2.max_concurrent_threads_per_session: 2`; no se observó un hijo real para verificar el efecto. |
-| Cancelación de un hijo activo al interrumpir raíz | **Pendiente** | No se observó un hijo activo; no se afirma propagación de cancelación. |
-| Aislamiento de eventos entre sesiones raíz | **Verificado con servidor simulado** | Prueba automatizada: cada suscripción solo recibe eventos de su raíz. No se probaron dos sesiones reales concurrentes. |
-| Cierre propio y limpieza del repositorio de prueba | **Verificada** | El proceso App Server de cada prueba se cerró y el repositorio temporal se eliminó. No se detectaron procesos Codex de prueba persistentes. |
-
-Las pruebas experimentales con inferencia se hicieron en repositorios `git` temporales, con autorización `never`, sandbox `workspace-write`, modelo explícito Luna y cuota ordinaria permitida. Una precondición local errónea en una comprobación intermedia detuvo la prueba antes de iniciar un turno. No se agotó la cuota ni se hizo benchmark.
-
-Detalle de los intentos: un primer turno de esfuerzo bajo no produjo archivos/eventos confirmables y la petición de interrupción respondió que ya no había un turno activo; se descarta como evidencia. La prueba de bajo esfuerzo posterior dejó el archivo raíz correcto y también apareció el archivo asignado al hijo, pero no se identificó un `thread/started` con `parentThreadId` raíz, así que la autoría del segundo archivo es ambigua. La prueba final de esfuerzo alto dejó el archivo raíz correcto, no mostró hilo/archivo hijo y aceptó la interrupción raíz. Todos los hilos eran efímeros y se cerraron junto con su proceso.
-
-### Decisión recomendada
-
-**Híbrida y supervisada.** El App Server sigue siendo el runtime y transporte de Codex, pero la aplicación debería supervisar cada hilo delegado desde el backend: validar modelo/esfuerzo y permisos, mantener su identidad y cancelar explícitamente cada hijo. El límite de profundidad de v2 no quedó técnicamente garantizado y la delegación solicitada no se observó. Esta alternativa está contemplada por `ARCHITECTURE.md`; no se desarrolla un motor de orquestación en AS.01.
-
-## 6. Pruebas y comprobaciones
-
-Comandos de desarrollo:
-
-```bash
-uv sync --project backend --extra dev --locked
-npm --prefix frontend ci
-./scripts/dev.sh
-```
-
-Comprobaciones reproducibles:
-
-```bash
-./scripts/check.sh
-uv run --project backend --extra dev pytest -c backend/pyproject.toml backend/tests
-uv run --project backend --extra dev ruff check backend/src backend/tests
-npm --prefix frontend run typecheck
-npm --prefix frontend run lint
-npm --prefix frontend run build
-git diff --check
-```
-
-Resultados registrados:
-
-- Backend: **16 pruebas pasadas** con App Server simulado, incluida la sanitización.
-- Ruff: limpio.
-- TypeScript typecheck: correcto.
-- oxlint: correcto.
-- Vite build: correcto.
-- Arranque conjunto: correcto; `/health` y rutas de diagnóstico respondieron con HTTP correcto y conexión real.
-- Playwright temporal `1.66.0` + `/usr/bin/chromium`: backend, Codex, autenticación, Luna, ambas cuotas y fechas de reinicio visibles; sin errores de navegador ni respuestas HTTP fallidas. No se añadió Playwright al proyecto.
-- `git diff --check`: ejecutar de nuevo después de la documentación y antes del commit.
-
-Las pruebas simuladas cubren handshake, concurrencia/respuestas intercaladas, notificaciones, solicitudes entrantes, error RPC, JSON malformado, timeout, desconexión, cierre del proceso propio, aislamiento de suscripciones y sanitización. Ninguna consume cuota de inferencia.
-
-## 7. Limitaciones, riesgos y pendientes
-
-1. No habilitar ejecución autónoma mientras no se pueda identificar y detener cada hilo delegado.
-2. No afirmar límites de profundidad efectivos en multi-agent v2.
-3. La prueba no confirma el esfuerzo ni tier efectivo del turno; solo que se enviaron explícitamente según el contrato.
-4. Alinear Node con `22.22.3` en el entorno de desarrollo futuro; no se cambió el Node global.
-5. AS.01 queda incompleto por AS01-AC04; la revisión externa decidirá si la evidencia pendiente se atiende dentro de AS.01 o mediante cambio aprobado.
-
-## 8. Cobertura de criterios de aceptación
-
-| Criterio | Estado | Motivo |
-|---|---|---|
-| AS01-AC01 | **Cumplido** | Frontend/backend arrancan con comandos reproducibles; `/health` y conexión real tienen estados claros. |
-| AS01-AC02 | **Cumplido** | Lecturas reales de ChatGPT Plus, Luna, cuota de cinco horas y semanal; respuesta sanitizada y consultas sin turnos. |
-| AS01-AC03 | **Cumplido** | Transporte probado con servidor simulado para los casos requeridos. |
-| AS01-AC04 | **Incompleto** | Sesión, escritura raíz e interrupción se probaron; no se demostró delegación nativa ni cancelación de descendientes. No se habilita autonomía. |
-| AS01-AC05 | **Cumplido con limitación** | Recomendación híbrida documentada según evidencia y alternativa autorizada en la arquitectura. |
-| AS01-AC06 | **Cumplido** | Backend, typecheck, lint, build, Playwright básico y revisión `diff --check` ejecutados; sin datos de cuenta en los archivos destinados al repositorio. |
-
-## 9. Estado Git y publicación
-
-La planificación se conserva en `551fccf`; los commits de implementación y la coincidencia del SHA local/remoto de `feat/agent-studio-mvp` se detallan en la entrega de esta sesión. `main` permanece en la base aprobada y no recibe cambios.
+La planificación original permanece sin cambios. El SHA base de `main` fue `57e76faac39aa8a558fd037e9de107f8f814c421`; el SHA revisado de entrada a AS.01.1 fue `7836e4c451c911e179f95f3c72ab4419b3fdf12b`. Los commits y el estado publicado se informan al cerrar AS.01.1.

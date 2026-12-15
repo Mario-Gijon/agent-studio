@@ -1,45 +1,26 @@
 # Estado de implementación
 
-**Hito:** AS.01 — Infraestructura e integración con Codex
+**Hito actual:** AS.01.1 — Consolidación del runtime supervisado
 
-**Estado:** incompleto; la infraestructura está lista, pero AS01-AC04 sigue pendiente por falta de evidencia de delegación nativa controlable.
+**Estado:** implementación y comprobaciones terminadas; pendiente revisión externa. AS.01 se puede cerrar como infraestructura supervisada con los límites de `AS.01.1.md`. No empezar AS.02 sin autorización explícita.
 
 **Rama:** `feat/agent-studio-mvp`
 
-**Base:** `main` en `57e76faac39aa8a558fd037e9de107f8f814c421`
+**SHA revisado de entrada:** `7836e4c451c911e179f95f3c72ab4419b3fdf12b`
 
-**Plan aprobado:** `docs/planning/agent-studio-mvp/` (sin cambios)
+**Base de main:** `57e76faac39aa8a558fd037e9de107f8f814c421` (sin cambios)
 
-## Hecho
+## Resultado
 
-- Estructura inicial, reglas permanentes, README, lockfiles, entorno Python aislado y scripts reproducibles.
-- Backend FastAPI local, transporte JSON-RPC asíncrono y adaptador para Codex App Server 0.175.0.
-- Diagnóstico real de conexión, autenticación sanitizada, GPT-6 Luna y cuotas de cinco horas y semanal.
-- Panel React/TypeScript/Vite con estados de carga y error y datos del backend real.
-- Pruebas simuladas de protocolo, política y sanitización.
-- Arranque conjunto verificado; comprobación básica con Playwright ejecutada con Chromium del sistema.
-- Evidencia experimental de sesión efímera, Luna, tier estándar, `never`, sandbox `workspaceWrite`, escritura autorizada e `interrupt` aceptado.
+- Adaptador JSON-RPC con desconexión y fallos observables, colas acotadas que invalidan continuidad, solicitudes entrantes asíncronas y limpieza de tareas propias.
+- Registro de sesiones y turnos propios, validación de modelo/tier/workspace/permisos, ownership estricto, preflight de cuenta/cuota/modelo, concurrencia global inicial de dos turnos y cancelación comprobada por evento terminal más estado real.
+- Prueba real: dos sesiones efímeras y workspaces distintos, dos turnos nuevos con Luna/esfuerzo bajo, dos archivos autorizados, atribución de eventos aislada y una interrupción confirmada; la otra sesión concluyó sin afectación.
+- Multi-agent nativo se desactiva por flags de proceso y config de hilo. El CLI listó ambas funciones como `false`; la respuesta App Server no expone el estado de feature del hilo y no se hizo una prueba conductual. Autonomía bloqueada.
+- `./scripts/check.sh`: 35 pruebas backend, Ruff, typecheck, oxlint, build y `git diff --check` correctos. Diagnóstico real por backend y proxy frontend; procesos propios cerrados. Node 22 no estaba disponible; no se instaló.
 
-## Pendiente y criterio de parada
+## Continuidad
 
-- La prueba real no identificó un hilo hijo mediante `thread/started` con `parentThreadId` igual al hilo raíz. No se demostró una delegación nativa, la configuración efectiva del perfil/esfuerzo hijo ni la cancelación propagada a descendientes.
-- AS01-AC04 queda **incompleto** y AS.01 no debe declararse terminado. No iniciar AS.02 hasta completar la revisión externa y recibir autorización.
-- La alternativa compatible recomendada está registrada en `DECISIONS_LOG.md`: conservar Codex como runtime de ejecución y añadir, cuando el alcance aprobado lo permita, supervisión directa del backend para cada hilo de trabajo, con modelo, esfuerzo y cancelación explícitos. No construir ahora un motor genérico de agentes.
-
-## Entorno comprobado
-
-- Codex CLI/App Server: `0.175.0`.
-- Python: `3.14.10`, aislado en `backend/.venv/`; las dependencias seleccionadas instalaron y pasaron las pruebas.
-- Node: `26.15.0`, npm `11.21.3`. El plan indicaba Node `22.22.3`; esta diferencia queda documentada. El frontend declara y comprobó compatibilidad dentro del rango `>=22.12 <27`.
-- Vite ocupó `5174` porque `5173` ya estaba en uso. El proceso de Agent Studio se cerró al terminar la comprobación.
-
-## Validación automatizada
-
-`./scripts/check.sh` ejecuta las pruebas backend, Ruff, typecheck, oxlint, build Vite y `git diff --check`. Última ejecución: 16 pruebas backend pasadas; Ruff, typecheck, oxlint y build correctos. Repetir `git diff --cached --check` después de preparar los archivos para commit.
-
-## Continuación segura
-
-1. Leer primero `AGENTS.md`, `docs/planning/agent-studio-mvp/` y `docs/implementation/AS.01.md`.
-2. Confirmar que se sigue en `feat/agent-studio-mvp` y que no hay cambios ajenos.
-3. Mantener el estado de AS.01 incompleto en el criterio indicado; no habilitar ejecución autónoma.
-4. No modificar la planificación aprobada ni comenzar AS.02 antes de la revisión externa.
+- Leer `AGENTS.md`, `README.md`, `docs/implementation/AS.01.1.md` y los documentos aprobados pertinentes antes del siguiente hito.
+- AS.03: roles/perfiles y contextos independientes. AS.04: presupuesto completo, persistencia y recuperación. AS.05: supervisor/motor solo tras resolver controles. AS.07: UI/streaming final. AS.08: continuidad/compactación e informes objetivos.
+- La fuente objetiva debe ser eventos, estados, respuestas de herramientas, Git y scripts. No gastar inferencia en documentación derivable. No declarar hitos completados por desaparición de una sesión.
+- Esperar revisión externa; no modificar la planificación original ni avanzar a AS.02.

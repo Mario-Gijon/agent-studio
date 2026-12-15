@@ -2,6 +2,8 @@
 
 Este registro conserva las decisiones de AS.01 sin reescribir la planificación aprobada.
 
+Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde se indique las decisiones iniciales de AS.01.
+
 ## AS01-D01 — Runtime y dependencias aisladas
 
 - Backend: Python `3.14.10`, FastAPI y `uv`, con `backend/pyproject.toml` y `backend/uv.lock`; el entorno vive en `backend/.venv/`.
@@ -29,16 +31,39 @@ Este registro conserva las decisiones de AS.01 sin reescribir la planificación 
 - El adaptador selecciona `gpt-6-luna`, envía `allowProviderModelFallback: false` solo al iniciar el hilo (el contrato de `thread/resume` 0.175.0 no tiene ese parámetro), selecciona tier estándar al iniciar/reanudar, solicita `serviceTierForTurn: "default"` por turno y valida modelo, aprobación y sandbox en la respuesta del hilo.
 - La escritura de la prueba se limitó a un repositorio efímero con `sandbox: "workspace-write"` y `approvalPolicy: "never"`. No se concedió acceso fuera de ese directorio.
 - Una creación efímera sin turno confirmó en la respuesta modelo Luna, tier `default`, `approvalPolicy: "never"` y sandbox `workspaceWrite`. Las pruebas de inferencia confirmaron el modelo/aprobación del hilo. El contrato de `turn/start` devuelve el turno, pero no confirma de forma independiente el esfuerzo efectivo ni el tier; el informe distingue solicitud de confirmación.
-- La política nativa por hilo configura multi-agent v2, modelo hijo Luna, esfuerzo hijo `low`, concurrencia máxima configurada en `2`, oculta overrides de modelo/esfuerzo y define un perfil `implementer` acotado. La prueba no confirmó que Codex crease un hilo hijo ni que aplicase esos valores a un subagente.
+- En la primera implementación se configuró multi-agent v2 y defaults de hijos; la revisión no confirmó un hilo hijo ni valores efectivos. AS.01.1 sustituyó esa configuración por la desactivación solicitada en flags de proceso y config de hilo (D08).
 
 ## AS01-D05 — Límite de profundidad y decisión de orquestación
 
 - En el contrato 0.175.0, `agents.max_depth` corresponde a v1 y se ignora en v2. Por eso no se incluye como si fuera un control efectivo. La descripción del perfil y las instrucciones al modelo no son una garantía técnica de profundidad.
 - La configuración v2 permite fijar límites de concurrencia por sesión; no establece aquí un límite de profundidad verificable. `multiAgentMode` está deprecado/ignorado y no se usa como método de habilitación.
-- **Recomendación: híbrida y supervisada.** Mantener App Server/Codex como runtime y usar el backend como frontera de supervisión para los hilos hijos: validar modelo/esfuerzo/permisos, identificar cada hilo y poder cancelarlo explícitamente. Esta es la alternativa mínima descrita por `ARCHITECTURE.md`; AS.01 no implementa ese motor ni habilita autonomía.
+- La recomendación inicial era supervisar hilos hijos. AS.01.1 la concreta como sesiones independientes creadas por Agent Studio, sin depender de delegación nativa; ver D07. No implementa motor autónomo.
 - Referencias fijadas a la versión instalada: [configuración de agentes 0.175.0](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/config/src/config_toml.rs) y [configuración de funciones 0.175.0](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/features/src/feature_configs.rs).
 
 ## AS01-D06 — Verificación visual sin dependencia nueva
 
 - Playwright se ejecutó temporalmente mediante `npm exec` con el Chromium existente en `/usr/bin/chromium`. No se añadió Playwright al lockfile ni al runtime.
 - El primer arranque señaló que el navegador incluido con la versión temporal de Playwright no estaba instalado; se resolvió usando Chromium del sistema. Se añadió el icono SVG explícito al HTML al detectar una solicitud implícita de `/favicon.ico` durante la revisión.
+
+## AS01.1-D07 — Sesiones independientes supervisadas
+
+- Codex App Server permanece como runtime. Agent Studio crea hilos separados por agente/rol, cada uno con identidad local, `threadId`, workspace, modelo, esfuerzo y permisos explícitos. El backend controla concurrencia por hilo y un máximo global inicial de dos turnos, además de atribución, cancelación y reconciliación; Python se reserva las operaciones deterministas.
+- Esta alternativa deja fuera el motor autónomo y la comunicación final Orchestrator-Implementer-Validator. Cada proceso solo actúa sobre hilos registrados por él; resume/interrupt/read/suscripción de IDs ajenos se rechazan.
+
+## AS01.1-D08 — Desactivación nativa y bloqueo de autonomía
+
+- El App Server propio recibe `--disable multi_agent_v2 --disable multi_agent`; `thread/start` solicita `features.multi_agent_v2.enabled=false`. Con las mismas flags, `codex features list` mostró ambas funciones desactivadas. No se toca configuración global.
+- Codex no devuelve la configuración efectiva del hilo y no se probó el comportamiento del modelo. La evidencia distingue solicitud, evaluación del CLI y comportamiento no probado. No habilitar autonomía hasta confirmar que no puede iniciarse trabajo nativo fuera del registro supervisado.
+- `allowProviderModelFallback=false` se solicita en `thread/start`; `thread/resume` no expone ese parámetro. El modelo se vuelve a seleccionar y validar en resume; el fallback efectivo no se confirma por separado.
+
+## AS01.1-D09 — Integridad y reconciliación
+
+- Las colas conservan límites de memoria. El overflow invalida de forma observable el stream/transporte afectado y bloquea la continuidad hasta reconciliar con estado Codex; nunca descarta silenciosamente el evento más antiguo.
+- Solicitudes entrantes tienen concurrencia y timeout acotados, fallan de forma segura sin manejador y no bloquean el lector. Eventos globales de cuenta/cuota no se mezclan con eventos de hilo.
+- Codex 0.175.0 rechaza `thread/read(includeTurns=true)` en hilos efímeros. Para ellos se usa evento terminal con `turnId` exacto y estado de hilo (`idle`) como confirmación de no actividad; para timeout sin evento/ID reconciliable se bloquea, nunca se repite automáticamente el turno.
+
+## AS01.1-D10 — Continuidad y trazabilidad
+
+- El estado de ejecución debe ser independiente del contexto del modelo; fallos de contexto son incidentes recuperables cuando sea posible. Aprovechar compactación nativa compatible, reanudar con continuidad si es seguro y crear otra sesión con contexto relevante si no lo es. La desaparición de una sesión no completa un hito.
+- El backend debe registrar hechos objetivos de eventos, estados, respuestas de herramientas, Git y scripts. Los agentes registran solo decisiones, problemas, soluciones y contexto técnico no derivable. Evitar informes duplicados y llamadas de inferencia para status/documentación determinista.
+- Relación: AS.03 implementa roles y handoffs; AS.04 presupuesto, persistencia y recuperación de interrupciones; AS.05 supervisor; AS.07 UI/streaming; AS.08 continuidad, compactación y recuperación. El esquema local 0.175.0 expone `thread/tokenUsage/updated` y items `context_compaction`; AS.01.1 solo registra esta capacidad futura.
