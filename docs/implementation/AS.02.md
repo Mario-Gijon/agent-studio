@@ -51,7 +51,7 @@ API principal: `/api/v1/projects`, `/api/v1/projects/{id}`, `/plans`, `/preparat
 - **AS02-AC03 — Cumplido:** rama nueva y continuación en worktree, árbol habitual dirty intacto y rama ocupada/protegida rechazada.
 - **AS02-AC04 — Cumplido:** checkpoint selectivo, push normal a bare con SHA comprobado, remoto divergente bloqueado, rama de recuperación, revert y conflicto abortado.
 - **AS02-AC05 — Cumplido:** importación no ejecuta comandos ni crea recursos; ningún campo del plan autoriza push/merge; sin inferencia.
-- **AS02-AC06 — Cumplido:** la ejecución inicial incluyó 72 pruebas; la suite actual tras AS.02.1 incluye 88, junto con Ruff, typecheck, oxlint, build y `git diff --check`. `git diff --cached --check` se confirma antes del commit.
+- **AS02-AC06 — Cumplido:** la ejecución inicial incluyó 72 pruebas; la suite actual tras AS.02.1 incluye 88, junto con Ruff, typecheck, oxlint, build, `git diff --check` y `git diff --cached --check`.
 
 ## Continuidad
 

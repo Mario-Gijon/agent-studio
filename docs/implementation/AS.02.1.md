@@ -15,7 +15,7 @@
 - Fixtures creados por las pruebas en directorios temporales; push probado contra remotos bare. Ningún repositorio real de usuario se usó como fixture.
 - Las regresiones cubren borrado/rename, contenido sensible en un archivo borrado, modo ejecutable, normalización CRLF, cambios de worktree e índice entre preview/staging/commit, ramas protegidas cambiadas después de proponer, HEAD no registrado, configuración de push adversa/cambiada, tag y recursión, conflicto abortado, fallo de aborto, fallo ordinario y estado ambiguo.
 - `pytest`: 88 pruebas backend pasaron, incluida la regresión de concurrencia AS.01.1. No hubo turnos de inferencia real: **0**.
-- `./scripts/check.sh`: correcto. Pasaron 88 pruebas backend en Python 3.14.10, Ruff, TypeScript typecheck, oxlint, build de producción Vite y `git diff --check`. El diff staged se comprobará al preparar el commit.
+- `./scripts/check.sh`: correcto. Pasaron 88 pruebas backend en Python 3.14.10, Ruff, TypeScript typecheck, oxlint, build de producción Vite y `git diff --check`. `git diff --cached --check` también pasó antes del commit.
 
 ## Límites
 
@@ -31,4 +31,4 @@
 - **AS02-AC03 — Cumplido:** worktree nuevo/continuado, checkout habitual dirty preservado, rama ocupada rechazada y política protegida revalidada.
 - **AS02-AC04 — Cumplido:** checkpoint de adiciones/modificaciones/borrados, tree SHA exacto, push fast-forward normal verificado y recovery no destructivo con resultados observables.
 - **AS02-AC05 — Cumplido:** el plan no autoautoriza ni se ejecuta; no hubo inferencia. Checkpoint es trazabilidad de árbol, no validación técnica.
-- **AS02-AC06 — Cumplido:** 88 pruebas backend (incluidas las regresiones de AS.01.1 y AS.02.1), Ruff, TypeScript typecheck, oxlint, build de producción Vite y `git diff --check`; `git diff --cached --check` se confirmará antes del commit.
+- **AS02-AC06 — Cumplido:** 88 pruebas backend (incluidas las regresiones de AS.01.1 y AS.02.1), Ruff, TypeScript typecheck, oxlint, build de producción Vite y ambos diff checks.
