@@ -1,6 +1,6 @@
 # Agent Studio
 
-Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. The browser does not start agent executions, and no autonomous orchestrator is implemented.
+Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. AS.05 adds a persisted deterministic execution supervisor exercised only through a data-only simulation; live autonomous execution remains hard-disabled.
 
 ## Requirements
 
@@ -48,7 +48,11 @@ AS.03 adds versioned Orchestrator, Implementer, and Validator profiles, contextu
 
 ## AS.04 quota and interruption control
 
-AS.04 reads the real Codex account-wide `codex` bucket, requires fresh five-hour and weekly windows, and gates managed turn starts both before admission and before JSON-RPC dispatch. Per-execution budgets require a separate local authorization; the account-wide observed increment is not attributed to an individual agent. A stop closes admission before reconciling and interrupting owned turns. State and `usage.csv` use XDG data storage; snapshots from disk are stale after restart. See [AS.04.md](docs/implementation/AS.04.md) for the policy, endpoints, evidence, and limits. AS.05 remains unstarted and autonomy remains disabled.
+AS.04 reads the real Codex account-wide `codex` bucket, requires fresh five-hour and weekly windows, and gates managed turn starts both before admission and before JSON-RPC dispatch. Per-execution budgets require a separate local authorization; the account-wide observed increment is not attributed to an individual agent. A stop closes admission before reconciling and interrupting owned turns. State and `usage.csv` use XDG data storage; snapshots from disk are stale after restart. See [AS.04.1.md](docs/implementation/AS.04.1.md) for the latest policy and interruption hardening.
+
+## AS.05 execution supervisor (simulation only)
+
+AS.05 persists execution proposals, authorization bindings, milestone/task transitions, continuity packets, role/session identities, checks, findings, Git intents, checkpoints, and publication status under `XDG_DATA_HOME/agent-studio/executions/`. The deterministic simulator exercises dependent milestones against temporary Git repositories and a bare remote. It does not create Codex sessions, call `turn/start`, or perform real agent work. The `/start` API returns a locked response; there is no API path that can enable live inference. See [AS.05.md](docs/implementation/AS.05.md) for evidence and limitations.
 
 ## Checks
 
@@ -73,4 +77,4 @@ Automated protocol tests use a simulated App Server and do not consume inference
 - Current progress: `docs/implementation/STATUS.md`
 - Implementation decisions: `docs/implementation/DECISIONS_LOG.md`
 
-AS.01 and AS.02 are externally accepted. AS.03 is accepted as a base for AS.04 with AC01/AC03 partial. AS.04 is implemented on `feat/agent-studio-mvp`, awaiting external review. Do not start AS.05 until review and resolution of the autonomy blockers.
+AS.01 and AS.02 are externally accepted. AS.03 remains accepted as a base with AC01/AC03 partial. AS.04.1 is implemented. AS.05 is under external review; live autonomous execution remains disabled pending the human risk decision and verification of the remaining AS.03 controls. Do not advance to AS.06 until authorized.

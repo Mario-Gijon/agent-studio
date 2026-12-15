@@ -150,7 +150,11 @@ async def test_local_api_exposes_only_sanitized_real_diagnostic_contract(
     tmp_path: Path,
 ) -> None:
     codex = FakeCodexAppServer()
-    app = create_app(lambda: codex, quota_data_dir=tmp_path / "quota")
+    app = create_app(
+        lambda: codex,
+        quota_data_dir=tmp_path / "quota",
+        execution_data_dir=tmp_path / "executions",
+    )
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -172,7 +176,11 @@ async def test_local_api_exposes_only_sanitized_real_diagnostic_contract(
 
 @pytest.mark.asyncio
 async def test_budget_mutations_require_local_origin_and_csrf_token(tmp_path: Path) -> None:
-    app = create_app(lambda: FakeCodexAppServer(), quota_data_dir=tmp_path / "quota")
+    app = create_app(
+        lambda: FakeCodexAppServer(),
+        quota_data_dir=tmp_path / "quota",
+        execution_data_dir=tmp_path / "executions",
+    )
     origin = "http://127.0.0.1:5173"
     budget_body = {
         "execution_id": "EX.01",
@@ -226,3 +234,30 @@ async def test_budget_mutations_require_local_origin_and_csrf_token(tmp_path: Pa
     assert authorization_response.json()["status"] == "READY"
     assert pause_response.status_code == 200
     assert pause_response.json()["status"] == "PAUSED"
+
+
+@pytest.mark.asyncio
+async def test_live_execution_api_remains_hard_disabled(tmp_path: Path) -> None:
+    codex = FakeCodexAppServer()
+    app = create_app(
+        lambda: codex,
+        quota_data_dir=tmp_path / "quota",
+        execution_data_dir=tmp_path / "executions",
+    )
+    origin = "http://127.0.0.1:5173"
+    async with app.router.lifespan_context(app):
+        app.state.local_token = LocalApiToken(tmp_path / "config" / "local-token")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            denied = await client.post("/api/v1/executions/EX.01/start")
+            token_response = await client.get("/api/v1/local-token", headers={"Origin": origin})
+            headers = {
+                "Origin": origin,
+                "X-Agent-Studio-Token": token_response.json()["token"],
+            }
+            blocked = await client.post("/api/v1/executions/EX.01/start", headers=headers)
+
+    assert denied.status_code == 403
+    assert blocked.status_code == 423
+    assert "disabled" in blocked.json()["detail"]
+    assert not any(method in {"thread/start", "turn/start"} for method in codex.calls)

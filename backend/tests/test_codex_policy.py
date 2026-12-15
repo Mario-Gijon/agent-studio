@@ -12,6 +12,7 @@ from agent_studio.agents.configuration import (
     resolve_profile,
     select_skill_ids,
 )
+from agent_studio.agents.contracts import TaskRequest
 from agent_studio.codex.app_server import (
     CODEX_MODEL,
     STANDARD_SERVICE_TIER,
@@ -352,6 +353,34 @@ async def test_turn_policy_and_ownership_are_enforced(tmp_path: Path) -> None:
     with pytest.raises(SessionPolicyError):
         await server.start_turn(
             session.thread_id, "do work", effort="low", approval_policy="on-request"
+        )
+    assert [method for method, _ in server.calls].count("turn/start") == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_start_uses_local_versioned_output_schema(tmp_path: Path) -> None:
+    server = RecordingAppServer()
+    session = await server.create_session(tmp_path)
+    schema = TaskRequest.model_json_schema(mode="validation")
+    await server.start_turn(
+        session.thread_id,
+        "Return a structured task request.",
+        effort="low",
+        output_schema=schema,
+    )
+    call = next(params for method, params in server.calls if method == "turn/start")
+    assert call["outputSchema"] == schema
+
+    with pytest.raises(ValueError, match="external resources"):
+        await server.start_turn(
+            session.thread_id,
+            "invalid schema",
+            effort="low",
+            output_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"ref": {"$ref": "https://example.invalid/schema"}},
+            },
         )
     assert [method for method, _ in server.calls].count("turn/start") == 1
 

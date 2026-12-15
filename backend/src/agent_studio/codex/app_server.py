@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shlex
@@ -657,6 +658,7 @@ class CodexAppServer:
         prompt: str,
         *,
         effort: str,
+        output_schema: dict[str, Any] | None = None,
         approval_policy: str | None = None,
         escalation_reason: str | None = None,
     ) -> dict[str, Any]:
@@ -677,6 +679,8 @@ class CodexAppServer:
             )
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
+        if output_schema is not None:
+            _validate_output_schema(output_schema)
 
         async with session.turn_lock:
             if session.start_uncertain:
@@ -769,6 +773,8 @@ class CodexAppServer:
                         "approvalPolicy": session.approval_policy,
                         "clientUserMessageId": client_message_id,
                     }
+                    if output_schema is not None:
+                        params["outputSchema"] = output_schema
                     session.starting_turn = True
 
                 # From here, cancellation or transport loss is ambiguous. Keep
@@ -1982,6 +1988,37 @@ def _has_disable_flag(command: list[str], feature: str) -> bool:
         command[index] == "--disable" and index + 1 < len(command) and command[index + 1] == feature
         for index in range(len(command))
     )
+
+
+def _validate_output_schema(schema: Any) -> None:
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ValueError("turn output schema must be a JSON object schema")
+    if schema.get("additionalProperties") is not False:
+        raise ValueError("turn output schema must reject unknown properties")
+    try:
+        encoded = json.dumps(
+            schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("turn output schema is not valid JSON") from exc
+    if len(encoded) > 64 * 1024:
+        raise ValueError("turn output schema exceeds the supported size")
+
+    def validate_refs(value: Any) -> None:
+        if isinstance(value, dict):
+            reference = value.get("$ref")
+            if reference is not None and (
+                not isinstance(reference, str)
+                or not reference.startswith(("#/$defs/", "#/definitions/"))
+            ):
+                raise ValueError("turn output schema cannot reference external resources")
+            for item in value.values():
+                validate_refs(item)
+        elif isinstance(value, list):
+            for item in value:
+                validate_refs(item)
+
+    validate_refs(schema)
 
 
 def _safe_error_message(error: Exception) -> str:

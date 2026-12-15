@@ -577,6 +577,7 @@ class GitService:
                     worktree,
                     "diff-tree",
                     "--no-commit-id",
+                    "-r",
                     "--name-only",
                     "-z",
                     "--no-renames",

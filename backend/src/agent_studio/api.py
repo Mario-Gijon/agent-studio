@@ -19,6 +19,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agent_studio.codex.app_server import CodexAppServer, CodexUnavailableError
 from agent_studio.codex.service import CodexDiagnostics
+from agent_studio.executions import (
+    AutonomyDisabledError,
+    ExecutionError,
+    ExecutionPolicy,
+    ExecutionService,
+)
 from agent_studio.local_security import (
     ALLOWED_UI_ORIGINS,
     LocalApiToken,
@@ -139,10 +145,27 @@ class BudgetPauseRequest(StrictModel):
     reason: str = Field(default="manual_pause", pattern=r"^manual_pause$")
 
 
+class ExecutionProposalRequest(StrictModel):
+    execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    project_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    snapshot_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    preparation_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    policy: ExecutionPolicy
+
+
+class ExecutionAuthorizeRequest(StrictModel):
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ExecutionStopRequest(StrictModel):
+    reason: str = Field(default="manual_pause", pattern=r"^manual_pause$")
+
+
 def create_app(
     server_factory: ServerFactory = CodexAppServer,
     *,
     quota_data_dir: Path | None = None,
+    execution_data_dir: Path | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -165,6 +188,15 @@ def create_app(
         app.state.codex_diagnostics = CodexDiagnostics(server)
         quota = QuotaSupervisor(server, data_dir=quota_data_dir)
         app.state.quotas = quota
+        executions = ExecutionService(
+            projects=projects,
+            plans=app.state.plans,
+            preparations=app.state.preparations,
+            quotas=quota,
+            data_dir=execution_data_dir,
+        )
+        app.state.executions = executions
+        executions.recover_abandoned()
         server.session_registered_handler = quota.register_session
         server.turn_start_gate = quota.before_turn_start
         server.turn_start_dispatch_guard = quota.before_turn_send
@@ -178,6 +210,7 @@ def create_app(
             pass
         try:
             await quota.start()
+            await executions.reconcile_startup()
             yield
         finally:
             await quota.close()
@@ -306,6 +339,99 @@ def create_app(
             return await request.app.state.quotas.resume(execution_id)
         except BudgetPolicyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/executions/proposals", status_code=201)
+    def propose_execution(body: ExecutionProposalRequest, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.executions.propose(
+                execution_id=body.execution_id,
+                project_id=body.project_id,
+                snapshot_id=body.snapshot_id,
+                preparation_id=body.preparation_id,
+                policy=body.policy,
+            )
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PreparationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PlanImportError as exc:
+            raise HTTPException(
+                status_code=409, detail="Authorized plan snapshot is unavailable"
+            ) from exc
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail="Project, plan, preparation, or budget was not found",
+            ) from exc
+
+    @app.get("/api/v1/executions/{execution_id}")
+    def get_execution(execution_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return request.app.state.executions.get(execution_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Execution was not found") from exc
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/v1/executions/{execution_id}/events")
+    def get_execution_events(execution_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return {"events": request.app.state.executions.events(execution_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Execution was not found") from exc
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/executions/{execution_id}/authorize")
+    def authorize_execution(
+        execution_id: str, body: ExecutionAuthorizeRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.executions.authorize(execution_id, body.digest)
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Execution was not found") from exc
+
+    @app.post("/api/v1/executions/{execution_id}/start", status_code=423)
+    def start_execution(execution_id: str, request: Request) -> None:
+        _require_mutation(request)
+        try:
+            request.app.state.executions.start_live(execution_id)
+        except AutonomyDisabledError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+
+    @app.post("/api/v1/executions/{execution_id}/pause")
+    async def pause_execution(
+        execution_id: str, body: ExecutionStopRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.executions.request_pause(execution_id, body.reason)
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/executions/{execution_id}/resume")
+    async def resume_execution(execution_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.executions.resume(execution_id)
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/executions/{execution_id}/reconcile")
+    async def reconcile_execution(execution_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.executions.reconcile(execution_id)
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Execution was not found") from exc
 
     @app.get("/api/v1/projects")
     def list_projects(request: Request) -> dict[str, Any]:
