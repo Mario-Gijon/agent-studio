@@ -15,7 +15,7 @@
 ## Resultado
 
 - AS.04 incorpora normalización estricta de cuota `codex` por duración de ventana, lectura/eventos con frescura y reconciliación, presupuesto explícito por ventana, bloqueo en la ruta efectiva de `turn/start`, pausa con cancelación verificable y persistencia XDG/CSV. Evidencia y límites están en [AS.04.md](AS.04.md).
-- La lectura real de metadatos 0.175.0 confirmó transporte, Luna y ambas ventanas, sin exponer datos personales. No se iniciaron turnos de inferencia nuevos. La suite final pasó con 175 pruebas backend, Ruff, TypeScript, oxlint, build Vite y diff checks; SHA de publicación se registrará al cierre.
+- La lectura real de metadatos 0.175.0 confirmó transporte, Luna y ambas ventanas, sin exponer datos personales. No se iniciaron turnos de inferencia nuevos. La suite final pasó con 175 pruebas backend, Ruff, TypeScript, oxlint, build Vite y diff checks; los commits y SHA remoto se informan en el cierre de AS.04.
 - Corrección separada: continuaciones conservan esfuerzo escalado vigente; inicio ambiguo conserva la reserva, y renovaciones de sesión reutilizan estado backend en memoria. AS.05 debe persistirla entre reinicios.
 - La cuota observada es compartida con otras sesiones y no es una medición exacta por agente ni un hard cap. No se habilita autonomía ni se acepta implícitamente el riesgo de procesos externos.
 
