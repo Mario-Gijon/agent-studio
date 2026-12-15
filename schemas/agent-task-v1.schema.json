@@ -1,0 +1,196 @@
+{
+  "$defs": {
+    "ContractPermission": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_policy": {
+          "const": "never",
+          "title": "Approval Policy",
+          "type": "string"
+        },
+        "sandbox": {
+          "enum": [
+            "read-only",
+            "workspace-write"
+          ],
+          "title": "Sandbox",
+          "type": "string"
+        },
+        "network_access": {
+          "const": false,
+          "default": false,
+          "title": "Network Access",
+          "type": "boolean"
+        },
+        "additional_roots": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 4,
+          "title": "Additional Roots",
+          "type": "array"
+        },
+        "allow_publish": {
+          "const": false,
+          "default": false,
+          "title": "Allow Publish",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "approval_policy",
+        "sandbox"
+      ],
+      "title": "ContractPermission",
+      "type": "object"
+    },
+    "ContractRole": {
+      "enum": [
+        "orchestrator",
+        "implementer",
+        "validator"
+      ],
+      "title": "ContractRole",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "execution_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Execution Id",
+      "type": "string"
+    },
+    "milestone_id": {
+      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "title": "Milestone Id",
+      "type": "string"
+    },
+    "task_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "requesting_role": {
+      "$ref": "#/$defs/ContractRole"
+    },
+    "recipient_role": {
+      "enum": [
+        "implementer",
+        "validator"
+      ],
+      "title": "Recipient Role",
+      "type": "string"
+    },
+    "parent_task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Parent Task Id"
+    },
+    "objective": {
+      "maxLength": 2000,
+      "minLength": 1,
+      "title": "Objective",
+      "type": "string"
+    },
+    "scope": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Scope",
+      "type": "array"
+    },
+    "constraints": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Constraints",
+      "type": "array"
+    },
+    "acceptance_criteria": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Acceptance Criteria",
+      "type": "array"
+    },
+    "references": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "References",
+      "type": "array"
+    },
+    "base_sha": {
+      "pattern": "^[0-9a-f]{40,64}$",
+      "title": "Base Sha",
+      "type": "string"
+    },
+    "workspace": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "title": "Workspace",
+      "type": "string"
+    },
+    "model": {
+      "const": "gpt-6-luna",
+      "default": "gpt-6-luna",
+      "title": "Model",
+      "type": "string"
+    },
+    "effort": {
+      "title": "Effort",
+      "type": "string"
+    },
+    "permission": {
+      "$ref": "#/$defs/ContractPermission"
+    },
+    "expected_deliverables": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Expected Deliverables",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "execution_id",
+    "milestone_id",
+    "task_id",
+    "requesting_role",
+    "recipient_role",
+    "objective",
+    "scope",
+    "acceptance_criteria",
+    "base_sha",
+    "workspace",
+    "effort",
+    "permission",
+    "expected_deliverables"
+  ],
+  "title": "TaskRequest",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/agent-task-v1.schema.json"
+}

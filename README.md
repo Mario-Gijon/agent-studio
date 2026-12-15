@@ -42,6 +42,10 @@ The local API can register and inspect projects, import a validated plan ZIP/fol
 
 Settings and the local token use `XDG_CONFIG_HOME`; project and operation JSON, plan snapshots, and managed worktrees use `XDG_DATA_HOME`. No database or project content is stored inside this repository. Import limits, schema, examples, APIs, and current limitations are documented in [PLAN_FORMAT_V1.md](docs/implementation/PLAN_FORMAT_V1.md) and [AS.02.md](docs/implementation/AS.02.md).
 
+## AS.03 role preparation
+
+AS.03 adds versioned Orchestrator, Implementer, and Validator profiles, contextual skills, strict task/result contracts, bounded command evidence, and Git tree checks for role changes. The App Server checks for enabled hooks and native child sessions before allowing managed role turns. This is configuration and reusable validation infrastructure; there is no autonomous milestone supervisor, custom hook installation, or local model. See [AS.03.md](docs/implementation/AS.03.md) for what the runtime confirms and what remains blocked.
+
 ## Checks
 
 ```bash
@@ -65,4 +69,4 @@ Automated protocol tests use a simulated App Server and do not consume inference
 - Current progress: `docs/implementation/STATUS.md`
 - Implementation decisions: `docs/implementation/DECISIONS_LOG.md`
 
-AS.01 and AS.02 are implemented on `feat/agent-studio-mvp`; AS.02 awaits external review. Do not start AS.03 until explicitly authorized after that review.
+AS.01 and AS.02 are externally accepted. AS.03 is implemented on `feat/agent-studio-mvp` and awaits external review. Do not start AS.04 before that review.

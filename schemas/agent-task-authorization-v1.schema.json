@@ -1,0 +1,157 @@
+{
+  "$defs": {
+    "ContractPermission": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_policy": {
+          "const": "never",
+          "title": "Approval Policy",
+          "type": "string"
+        },
+        "sandbox": {
+          "enum": [
+            "read-only",
+            "workspace-write"
+          ],
+          "title": "Sandbox",
+          "type": "string"
+        },
+        "network_access": {
+          "const": false,
+          "default": false,
+          "title": "Network Access",
+          "type": "boolean"
+        },
+        "additional_roots": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 4,
+          "title": "Additional Roots",
+          "type": "array"
+        },
+        "allow_publish": {
+          "const": false,
+          "default": false,
+          "title": "Allow Publish",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "approval_policy",
+        "sandbox"
+      ],
+      "title": "ContractPermission",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "execution_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Execution Id",
+      "type": "string"
+    },
+    "milestone_id": {
+      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "title": "Milestone Id",
+      "type": "string"
+    },
+    "allowed_task_ids": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Allowed Task Ids",
+      "type": "array"
+    },
+    "authorized_scope": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Authorized Scope",
+      "type": "array"
+    },
+    "authorized_acceptance_criteria": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Authorized Acceptance Criteria",
+      "type": "array"
+    },
+    "required_constraints": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Required Constraints",
+      "type": "array"
+    },
+    "allowed_deliverables": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Allowed Deliverables",
+      "type": "array"
+    },
+    "recipient_role": {
+      "enum": [
+        "implementer",
+        "validator"
+      ],
+      "title": "Recipient Role",
+      "type": "string"
+    },
+    "base_sha": {
+      "pattern": "^[0-9a-f]{40,64}$",
+      "title": "Base Sha",
+      "type": "string"
+    },
+    "workspace": {
+      "maxLength": 4096,
+      "minLength": 2,
+      "title": "Workspace",
+      "type": "string"
+    },
+    "effort": {
+      "pattern": "^(low|medium|high|xhigh)$",
+      "title": "Effort",
+      "type": "string"
+    },
+    "permission": {
+      "$ref": "#/$defs/ContractPermission"
+    },
+    "authorized_references": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Authorized References",
+      "type": "array"
+    }
+  },
+  "required": [
+    "execution_id",
+    "milestone_id",
+    "allowed_task_ids",
+    "authorized_scope",
+    "authorized_acceptance_criteria",
+    "allowed_deliverables",
+    "recipient_role",
+    "base_sha",
+    "workspace",
+    "effort",
+    "permission"
+  ],
+  "title": "TaskAuthorization",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/agent-task-authorization-v1.schema.json"
+}

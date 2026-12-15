@@ -1,0 +1,188 @@
+{
+  "$defs": {
+    "FindingSeverity": {
+      "enum": [
+        "blocking",
+        "major",
+        "minor"
+      ],
+      "title": "FindingSeverity",
+      "type": "string"
+    },
+    "ValidationFinding": {
+      "additionalProperties": false,
+      "properties": {
+        "finding_id": {
+          "pattern": "^[A-Z][A-Z0-9._-]{2,39}$",
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "criterion_id": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Criterion Id",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/FindingSeverity"
+        },
+        "description": {
+          "maxLength": 3000,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File"
+        },
+        "line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Line"
+        },
+        "reproduction_steps": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Reproduction Steps",
+          "type": "array"
+        },
+        "expected": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "title": "Expected",
+          "type": "string"
+        },
+        "observed": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "title": "Observed",
+          "type": "string"
+        },
+        "evidence_refs": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "title": "Evidence Refs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "finding_id",
+        "criterion_id",
+        "severity",
+        "description",
+        "reproduction_steps",
+        "expected",
+        "observed"
+      ],
+      "title": "ValidationFinding",
+      "type": "object"
+    },
+    "ValidatorVerdict": {
+      "enum": [
+        "APPROVED",
+        "CHANGES_REQUIRED",
+        "BLOCKED",
+        "INCOMPLETE"
+      ],
+      "title": "ValidatorVerdict",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "execution_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Execution Id",
+      "type": "string"
+    },
+    "milestone_id": {
+      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "title": "Milestone Id",
+      "type": "string"
+    },
+    "task_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "verdict": {
+      "$ref": "#/$defs/ValidatorVerdict"
+    },
+    "reviewed_tree_sha": {
+      "pattern": "^[0-9a-f]{40,64}$",
+      "title": "Reviewed Tree Sha",
+      "type": "string"
+    },
+    "criteria_covered": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Criteria Covered",
+      "type": "array"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/ValidationFinding"
+      },
+      "maxItems": 256,
+      "title": "Findings",
+      "type": "array"
+    },
+    "optional_suggestions": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Optional Suggestions",
+      "type": "array"
+    },
+    "evidence_refs": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Evidence Refs",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "execution_id",
+    "milestone_id",
+    "task_id",
+    "verdict",
+    "reviewed_tree_sha"
+  ],
+  "title": "ValidatorResult",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/agent-validator-result-v1.schema.json"
+}

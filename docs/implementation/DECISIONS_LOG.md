@@ -122,3 +122,38 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 ## AS02.1-D20 — Compatibilidad del registro existente
 
 - Las entradas antiguas de checkpoint siguen siendo legibles, pero sin tree SHA no califican como resultado de publicación validado. Se conserva el historial sin migrar contenido y se pide una reconciliación explícita o un nuevo checkpoint.
+
+## AS03-D21 — Perfiles versionados y límites efectivos
+
+- `profiles-v1.json` fija Luna/tier estándar, permisos por rol y skills permitidas. Orchestrator usa `read-only`; Implementer y Validator usan `workspace-write`, sin red ni raíces adicionales. Full access queda fuera del perfil hasta poder autorizarlo y verificarlo sin ambigüedad.
+- Esfuerzos por rol/hito se heredan del manifiesto AS.02, se intersectan con el catálogo actual y se envían explícitamente. Solo se reportan como solicitados. El límite de una escalada por rol/hito/ejecución vive en memoria del App Server; AS.05 debe persistirlo antes de automatizar o reanudar entre procesos.
+
+## AS03-D22 — Desactivación y detección de delegación no autorizada
+
+- Codex 0.175.0 recibe `agents.enabled=false`, `features.multi_agent_v2.enabled=false`, `disable_native_tools=true` y flags `--disable` para ambas generaciones. La fuente del release documenta que `disable_native_tools` oculta herramientas nativas; la respuesta App Server no confirma el estado efectivo del hilo y no se hizo una nueva prueba de comportamiento.
+- Un `thread/started` hijo no registrado es violación sticky y bloquea más turnos incluso después de reconciliar. La creación de sesiones de rol exige los dos flags en el proceso antes de crear el hilo. El runtime aún permite ejecutar procesos; no hay una allowlist contractual que impida lanzar un CLI externo. La autonomía sigue deshabilitada hasta una barrera técnica demostrada.
+
+## AS03-D23 — Selección contextual de skills y hooks
+
+- Las skills se versionan como `SKILL.md` con frontmatter `name`/`description`; el backend carga solo las autorizadas por rol/tag y las inyecta en `developerInstructions`. `skills/list` existe en el protocolo, pero no selecciona skills por hilo; no se afirma carga nativa.
+- `hooks/list` se usa antes de crear sesiones de rol y antes de reanudar/iniciar turnos. Inventario incompleto, warnings, errores o hooks habilitados bloquean. Los eventos `hook/started` y `hook/completed` bloquean. No se configuran hooks propios ni se modifica el estado global; la consulta preflight no bloquea cambios de configuración concurrentes. Una consulta real sin inferencia con CLI 0.175.0 observó un workspace temporal, cero hooks habilitados, cero warnings/errors y cero turnos iniciados; App Server no devolvió su versión.
+- Los eventos App Server son suficientes para el seguimiento objetivo de AS.03, así que no se añade hook de escritura ni de resumen. La lista de eventos soportados del release incluye `preToolUse`, `preCompact`, `sessionStart`, `subagentStart/Stop`, `stop` e `interrupt`.
+
+## AS03-D24 — Contratos, alcance por rol y continuidad
+
+- TaskRequest, autorización, tres resultados de rol y ContinuityPacket tienen esquemas JSON v1 estrictos. Una propuesta nunca amplía workspace, SHA, esfuerzo, permisos, referencias, entregables o publicación autorizados. Se rechazan planes que no fijen Luna, workspaces no canónicos y referencias externas/traversal.
+- Validator compara entradas de árbol Git antes/después y limita sus cambios netos a paths exactos de evidencia autorizados; Implementer se limita a su scope; Orchestrator no puede cambiar el árbol. `validator_result_matches()` liga identidad y tree SHA actual; todavía no autoriza ni cierra ejecuciones. La exclusión de escritores mientras se valida y publica corresponde a AS.05.
+- Los paquetes de continuidad omiten conversación privada y enlazan especificación, restricciones, SHA, decisiones, trabajo y evidencia. AS.05/AS.08 registrarán eventos, compactación, recuperación y snapshots persistentes.
+
+## AS03-D25 — Comprobaciones autorizadas
+
+- `run_authorized_check()` solo ejecuta argv que el backend autorizó exactamente (máximo 64 argumentos/32 KiB), sin `shell=True`, con timeout de hasta 600 s, salida retenida acotada, limpieza del grupo de procesos y registro de exit code/duración/tamaño/hash. La clave de capacidad es volátil al proceso. El helper no crea por sí mismo un sandbox del sistema operativo y todavía no es un endpoint de ejecución.
+
+## AS03-D26 — Validación previa y referencias acotadas
+
+- La resolución rechaza un plan que no fije explícitamente `gpt-6-luna`; valida esfuerzos malformados y paths/workspaces canónicos. Los identificadores y referencias de contratos tienen formatos acotados, y los IDs de Validator y `tree SHA` deben coincidir antes de aceptar una aprobación.
+- Las sesiones revalidan el perfil resuelto, incluida identidad, skills, instrucciones, esfuerzo y permisos antes de consultar hooks o crear el hilo. Un Validator no puede ampliar una autorización exacta mediante el nombre de un directorio. La comparación de árbol detecta los cambios netos posteriores; no impide una escritura transitoria que después se revierta. La aprobación tampoco equivale a exclusión de escritores, que pertenece a AS.05.
+
+## AS03-D27 — Confirmación exacta del workspace
+
+- `thread/start` debe devolver exactamente una raíz runtime y, en `workspace-write`, exactamente esa raíz escribible; un permiso discrepante deja el hilo propio registrado pero bloqueado, sin inicio de turnos. El contrato 0.175.0 no contiene RPC de cierre individual de hilo, por lo que un hilo persistente incorrectamente configurado podría seguir en el historial de Codex. La regresión es simulada.

@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "model": "gpt-6-luna",
+  "service_tier": "default",
+  "max_selected_skills": 5,
+  "allow_full_access": false,
+  "roles": {
+    "orchestrator": {
+      "instructions": "roles/orchestrator.md",
+      "approval_policy": "never",
+      "sandbox": "read-only",
+      "allowed_skills": [
+        "milestone-execution",
+        "task-delegation",
+        "context-management",
+        "technical-reporting"
+      ]
+    },
+    "implementer": {
+      "instructions": "roles/implementer.md",
+      "approval_policy": "never",
+      "sandbox": "workspace-write",
+      "allowed_skills": [
+        "milestone-execution",
+        "context-management",
+        "software-development",
+        "frontend-development",
+        "backend-development",
+        "debugging",
+        "automated-testing",
+        "security-review",
+        "browser-testing",
+        "evidence-capture",
+        "technical-reporting"
+      ]
+    },
+    "validator": {
+      "instructions": "roles/validator.md",
+      "approval_policy": "never",
+      "sandbox": "workspace-write",
+      "allowed_skills": [
+        "milestone-execution",
+        "context-management",
+        "debugging",
+        "automated-testing",
+        "code-review",
+        "security-review",
+        "browser-testing",
+        "evidence-capture",
+        "technical-reporting"
+      ]
+    }
+  }
+}

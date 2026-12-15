@@ -1,0 +1,126 @@
+{
+  "$defs": {
+    "ContractRole": {
+      "enum": [
+        "orchestrator",
+        "implementer",
+        "validator"
+      ],
+      "title": "ContractRole",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "execution_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Execution Id",
+      "type": "string"
+    },
+    "milestone_id": {
+      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "title": "Milestone Id",
+      "type": "string"
+    },
+    "role": {
+      "$ref": "#/$defs/ContractRole"
+    },
+    "objective": {
+      "maxLength": 2000,
+      "minLength": 1,
+      "title": "Objective",
+      "type": "string"
+    },
+    "specification_refs": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Specification Refs",
+      "type": "array"
+    },
+    "constraints": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Constraints",
+      "type": "array"
+    },
+    "base_sha": {
+      "pattern": "^[0-9a-f]{40,64}$",
+      "title": "Base Sha",
+      "type": "string"
+    },
+    "workspace": {
+      "maxLength": 4096,
+      "minLength": 2,
+      "title": "Workspace",
+      "type": "string"
+    },
+    "decisions": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Decisions",
+      "type": "array"
+    },
+    "completed_work": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Completed Work",
+      "type": "array"
+    },
+    "pending_work": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Pending Work",
+      "type": "array"
+    },
+    "findings": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Findings",
+      "type": "array"
+    },
+    "evidence_refs": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Evidence Refs",
+      "type": "array"
+    },
+    "recovery_state": {
+      "default": "",
+      "maxLength": 2000,
+      "title": "Recovery State",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "execution_id",
+    "milestone_id",
+    "role",
+    "objective",
+    "base_sha",
+    "workspace"
+  ],
+  "title": "ContinuityPacket",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/agent-continuity-packet-v1.schema.json"
+}

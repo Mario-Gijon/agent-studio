@@ -1,0 +1,155 @@
+{
+  "$defs": {
+    "CommandEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "exit_code": {
+          "maximum": 255,
+          "minimum": -255,
+          "title": "Exit Code",
+          "type": "integer"
+        },
+        "duration_ms": {
+          "maximum": 605000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "stdout_bytes": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Stdout Bytes",
+          "type": "integer"
+        },
+        "stderr_bytes": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Stderr Bytes",
+          "type": "integer"
+        },
+        "stdout_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Stdout Sha256",
+          "type": "string"
+        },
+        "stderr_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Stderr Sha256",
+          "type": "string"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "command_id",
+        "exit_code",
+        "duration_ms",
+        "stdout_bytes",
+        "stderr_bytes",
+        "stdout_sha256",
+        "stderr_sha256",
+        "truncated",
+        "required"
+      ],
+      "title": "CommandEvidence",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "execution_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Execution Id",
+      "type": "string"
+    },
+    "milestone_id": {
+      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "title": "Milestone Id",
+      "type": "string"
+    },
+    "task_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Task Id",
+      "type": "string"
+    },
+    "work_summary": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Work Summary",
+      "type": "string"
+    },
+    "changed_files": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 512,
+      "title": "Changed Files",
+      "type": "array"
+    },
+    "checks": {
+      "items": {
+        "$ref": "#/$defs/CommandEvidence"
+      },
+      "maxItems": 128,
+      "title": "Checks",
+      "type": "array"
+    },
+    "limitations": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Limitations",
+      "type": "array"
+    },
+    "pending_problems": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Pending Problems",
+      "type": "array"
+    },
+    "evidence_refs": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Evidence Refs",
+      "type": "array"
+    },
+    "continuity": {
+      "default": "",
+      "maxLength": 6000,
+      "title": "Continuity",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "execution_id",
+    "milestone_id",
+    "task_id",
+    "work_summary"
+  ],
+  "title": "ImplementerResult",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/agent-implementer-result-v1.schema.json"
+}

@@ -1,0 +1,85 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "execution_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$",
+      "title": "Execution Id",
+      "type": "string"
+    },
+    "milestone_id": {
+      "pattern": "^AS\\.\\d{2}(?:\\.\\d+)?$",
+      "title": "Milestone Id",
+      "type": "string"
+    },
+    "state": {
+      "enum": [
+        "completed",
+        "blocked",
+        "incomplete",
+        "in_progress"
+      ],
+      "title": "State",
+      "type": "string"
+    },
+    "tasks_completed": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Tasks Completed",
+      "type": "array"
+    },
+    "decisions": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Decisions",
+      "type": "array"
+    },
+    "pending_findings": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Pending Findings",
+      "type": "array"
+    },
+    "blocking_reason": {
+      "anyOf": [
+        {
+          "maxLength": 2000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Blocking Reason"
+    },
+    "result_refs": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Result Refs",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "execution_id",
+    "milestone_id",
+    "state"
+  ],
+  "title": "OrchestratorSummary",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-studio.local/schemas/agent-orchestrator-summary-v1.schema.json"
+}

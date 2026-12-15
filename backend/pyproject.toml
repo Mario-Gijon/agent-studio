@@ -24,7 +24,16 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_studio"]
-force-include = { "../schemas/plan-v1.schema.json" = "agent_studio/schemas/plan-v1.schema.json" }
+
+[tool.hatch.build.targets.wheel.force-include]
+"../schemas/plan-v1.schema.json" = "agent_studio/schemas/plan-v1.schema.json"
+"../schemas/agent-profiles-v1.schema.json" = "agent_studio/schemas/agent-profiles-v1.schema.json"
+"../schemas/agent-task-v1.schema.json" = "agent_studio/schemas/agent-task-v1.schema.json"
+"../schemas/agent-task-authorization-v1.schema.json" = "agent_studio/schemas/agent-task-authorization-v1.schema.json"
+"../schemas/agent-implementer-result-v1.schema.json" = "agent_studio/schemas/agent-implementer-result-v1.schema.json"
+"../schemas/agent-validator-result-v1.schema.json" = "agent_studio/schemas/agent-validator-result-v1.schema.json"
+"../schemas/agent-orchestrator-summary-v1.schema.json" = "agent_studio/schemas/agent-orchestrator-summary-v1.schema.json"
+"../schemas/agent-continuity-packet-v1.schema.json" = "agent_studio/schemas/agent-continuity-packet-v1.schema.json"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

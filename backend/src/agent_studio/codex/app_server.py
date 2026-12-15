@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent_studio.agents.configuration import (
+    EFFORT_RANK,
+    AgentConfigurationError,
+    AgentProfile,
+    profile_audit,
+    validate_resolved_profile,
+)
 from agent_studio.codex.events import BoundedEventStream
 from agent_studio.codex.rpc import (
     JsonRpcClient,
@@ -74,6 +81,7 @@ class ManagedSession:
     thread_id: str
     workspace: Path
     role: str
+    task_id: str | None
     approval_policy: str
     sandbox: str
     ephemeral: bool
@@ -81,6 +89,14 @@ class ManagedSession:
     process_delegation_disable_flags_requested: bool
     model_fallback_disable_requested: bool
     policy_confirmed: bool
+    agent_profile: AgentProfile | None = None
+    native_delegation_config_requested: bool = True
+    native_delegation_violation: bool = False
+    hooks_inventory_checked: bool = False
+    hooks_policy_confirmed: bool = False
+    hooks_policy_violation: bool = False
+    configured_hook_count: int = 0
+    escalation_attempted: bool = False
     turns: dict[str, ManagedTurn] = field(default_factory=dict)
     active_turn_id: str | None = None
     start_uncertain: bool = False
@@ -164,6 +180,7 @@ class CodexAppServer:
         self._unmatched_events: deque[JsonRpcNotification] = deque()
         self._sessions: dict[str, ManagedSession] = {}
         self._sessions_by_local_id: dict[str, ManagedSession] = {}
+        self._milestone_escalations: set[tuple[str, str, str]] = set()
         self._event_lock = asyncio.Lock()
         self._closing = False
 
@@ -317,25 +334,72 @@ class CodexAppServer:
         ephemeral: bool = True,
         approval_policy: str = "never",
         sandbox: str = "workspace-write",
+        agent_profile: AgentProfile | None = None,
+        task_id: str | None = None,
     ) -> ManagedSession:
+        if agent_profile is not None:
+            try:
+                validate_resolved_profile(agent_profile)
+            except AgentConfigurationError as exc:
+                raise SessionPolicyError("resolved agent profile is not authorized") from exc
         workdir = _absolute_directory(cwd)
+        if task_id is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", task_id
+        ):
+            raise SessionPolicyError("task identity is invalid")
         _validate_thread_policy(approval_policy, sandbox)
         if not role or len(role) > 40:
             raise ValueError("role must be a short non-empty label")
-        config = {"features": {"multi_agent_v2": {"enabled": False}}}
-        response = await self._request(
-            "thread/start",
-            {
-                "cwd": str(workdir),
-                "runtimeWorkspaceRoots": [str(workdir)],
-                "model": CODEX_MODEL,
-                "allowProviderModelFallback": False,
-                "serviceTier": STANDARD_SERVICE_TIER,
-                "approvalPolicy": approval_policy,
-                "sandbox": sandbox,
-                "ephemeral": ephemeral,
-                "config": config,
+        if agent_profile is not None:
+            if role != "worker" and role != agent_profile.role.value:
+                raise SessionPolicyError("requested role differs from the resolved agent profile")
+            role = agent_profile.role.value
+            approval_policy = agent_profile.permission.approval_policy
+            sandbox = agent_profile.permission.sandbox
+            if (
+                agent_profile.model != CODEX_MODEL
+                or agent_profile.service_tier != STANDARD_SERVICE_TIER
+            ):
+                raise SessionPolicyError("agent profile model or service tier is not authorized")
+            _validate_thread_policy(
+                agent_profile.permission.approval_policy,
+                agent_profile.permission.sandbox,
+            )
+            if agent_profile.role.value in {"implementer", "validator"} and task_id is None:
+                raise SessionPolicyError(
+                    "Implementer and Validator sessions require a task identity"
+                )
+            if not self._delegation_disabled_in_command():
+                raise SessionPolicyError(
+                    "managed role sessions require native delegation disabled at process startup"
+                )
+            configured_hook_count = await self._assert_no_enabled_hooks(workdir)
+        else:
+            configured_hook_count = 0
+        config = {
+            "agents": {"enabled": False},
+            "features": {
+                "multi_agent_v2": {
+                    "enabled": False,
+                    "disable_native_tools": True,
+                }
             },
+        }
+        params: dict[str, Any] = {
+            "cwd": str(workdir),
+            "runtimeWorkspaceRoots": [str(workdir)],
+            "model": CODEX_MODEL,
+            "allowProviderModelFallback": False,
+            "serviceTier": STANDARD_SERVICE_TIER,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+            "ephemeral": ephemeral,
+            "config": config,
+        }
+        if agent_profile is not None:
+            params["developerInstructions"] = agent_profile.developer_instructions
+        response = await self._request(
+            "thread/start", params
         )
         thread = response.get("thread") if isinstance(response, dict) else None
         thread_id = thread.get("id") if isinstance(thread, dict) else None
@@ -345,18 +409,24 @@ class CodexAppServer:
             raise CodexUnavailableError(
                 "Codex returned an identifier already owned by this process"
             )
-        confirmed = _verify_session_policy(
-            response,
-            thread_id=thread_id,
-            workspace=workdir,
-            approval_policy=approval_policy,
-            sandbox=sandbox,
-        )
+        policy_error: SessionPolicyError | None = None
+        try:
+            confirmed = _verify_session_policy(
+                response,
+                thread_id=thread_id,
+                workspace=workdir,
+                approval_policy=approval_policy,
+                sandbox=sandbox,
+            )
+        except SessionPolicyError as exc:
+            confirmed = False
+            policy_error = exc
         session = ManagedSession(
             session_id=str(uuid.uuid4()),
             thread_id=thread_id,
             workspace=workdir,
             role=role,
+            task_id=task_id,
             approval_policy=approval_policy,
             sandbox=sandbox,
             ephemeral=ephemeral,
@@ -364,12 +434,39 @@ class CodexAppServer:
             process_delegation_disable_flags_requested=self._delegation_disabled_in_command(),
             model_fallback_disable_requested=True,
             policy_confirmed=confirmed,
+            agent_profile=agent_profile,
+            hooks_inventory_checked=agent_profile is not None,
+            hooks_policy_confirmed=agent_profile is not None,
+            configured_hook_count=configured_hook_count,
         )
         async with self._event_lock:
             self._sessions[thread_id] = session
             self._sessions_by_local_id[session.session_id] = session
             await self._replay_early_events_locked(thread_id, session)
+        if policy_error is not None:
+            self.last_error = "session_policy_mismatch"
+            raise SessionPolicyError(
+                "Codex created a managed thread whose policy is unconfirmed; no turn was started"
+            ) from policy_error
         return session
+
+    async def create_agent_session(
+        self, cwd: str | Path, profile: AgentProfile, *, task_id: str | None = None
+    ) -> ManagedSession:
+        """Create a fresh, owned role session from a resolved backend profile."""
+        try:
+            validate_resolved_profile(profile)
+        except AgentConfigurationError as exc:
+            raise SessionPolicyError("resolved agent profile is not authorized") from exc
+        return await self.create_session(
+            cwd,
+            role=profile.role.value,
+            ephemeral=False,
+            approval_policy=profile.permission.approval_policy,
+            sandbox=profile.permission.sandbox,
+            agent_profile=profile,
+            task_id=task_id,
+        )
 
     async def start_thread(
         self,
@@ -387,20 +484,33 @@ class CodexAppServer:
 
     async def resume_session(self, thread_id: str) -> ManagedSession:
         session = self._owned_session(thread_id)
+        if not session.policy_confirmed:
+            raise SessionPolicyError("thread policy is unconfirmed; resume is blocked")
         if session.start_uncertain:
             raise TurnStartAmbiguousError("reconcile the pending turn before resuming this session")
-        response = await self._request(
-            "thread/resume",
-            {
-                "threadId": session.thread_id,
-                "cwd": str(session.workspace),
-                "runtimeWorkspaceRoots": [str(session.workspace)],
-                "model": CODEX_MODEL,
-                "serviceTier": STANDARD_SERVICE_TIER,
-                "approvalPolicy": session.approval_policy,
-                "sandbox": session.sandbox,
+        if session.agent_profile is not None:
+            await self._refresh_session_hook_policy(session)
+        params: dict[str, Any] = {
+            "threadId": session.thread_id,
+            "cwd": str(session.workspace),
+            "runtimeWorkspaceRoots": [str(session.workspace)],
+            "model": CODEX_MODEL,
+            "serviceTier": STANDARD_SERVICE_TIER,
+            "approvalPolicy": session.approval_policy,
+            "sandbox": session.sandbox,
+            "config": {
+                "agents": {"enabled": False},
+                "features": {
+                    "multi_agent_v2": {
+                        "enabled": False,
+                        "disable_native_tools": True,
+                    }
+                },
             },
-        )
+        }
+        if session.agent_profile is not None:
+            params["developerInstructions"] = session.agent_profile.developer_instructions
+        response = await self._request("thread/resume", params)
         confirmed = _verify_session_policy(
             response,
             thread_id=session.thread_id,
@@ -410,6 +520,7 @@ class CodexAppServer:
         )
         session.policy_confirmed = confirmed
         session.process_delegation_disable_flags_requested = self._delegation_disabled_in_command()
+        session.native_delegation_config_requested = True
         return session
 
     async def resume_thread(self, thread_id: str, cwd: str | Path | None = None) -> dict[str, Any]:
@@ -426,22 +537,63 @@ class CodexAppServer:
         *,
         effort: str,
         approval_policy: str | None = None,
+        escalation_reason: str | None = None,
     ) -> dict[str, Any]:
         session = self._owned_session(thread_id)
         if not session.policy_confirmed or not session.delegation_disable_requested:
             raise SessionPolicyError(
                 "session policy is not confirmed or delegation is not disabled"
             )
+        if (
+            not session.process_delegation_disable_flags_requested
+            or not session.native_delegation_config_requested
+        ):
+            raise SessionPolicyError("native delegation disable settings were not requested")
+        if session.agent_profile is not None and (
+            not session.hooks_inventory_checked
+            or not session.hooks_policy_confirmed
+            or session.hooks_policy_violation
+        ):
+            raise SessionPolicyError("session hook inventory is not verified safe")
+        if session.native_delegation_violation:
+            raise SessionPolicyError("unmanaged child session observed; role policy is blocked")
         if not session.event_continuity_valid:
             raise SessionPolicyError("session event continuity needs state reconciliation")
         if effort not in ALLOWED_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {effort}")
+        if session.agent_profile is not None:
+            profile = session.agent_profile
+            if effort not in profile.allowed_efforts:
+                raise SessionPolicyError("requested effort exceeds this role and milestone profile")
+            if effort == profile.initial_effort:
+                if escalation_reason is not None:
+                    raise SessionPolicyError("escalation reason supplied without an escalation")
+            else:
+                if EFFORT_RANK[effort] < EFFORT_RANK[profile.initial_effort]:
+                    raise SessionPolicyError("reasoning downgrade is not permitted by this profile")
+                if (
+                    not isinstance(escalation_reason, str)
+                    or len(escalation_reason) > 500
+                    or len(escalation_reason.strip()) < 12
+                ):
+                    raise SessionPolicyError(
+                        "reasoning escalation requires a concise justification"
+                    )
+                escalation_key = (
+                    profile.execution_id or "local",
+                    profile.milestone_id,
+                    profile.role.value,
+                )
+                if session.escalation_attempted or escalation_key in self._milestone_escalations:
+                    raise SessionPolicyError("role already used its milestone reasoning escalation")
         if approval_policy is not None and approval_policy != session.approval_policy:
             raise SessionPolicyError(
                 "turn approval policy differs from the authorized session policy"
             )
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
+        if session.agent_profile is not None:
+            await self._refresh_session_hook_policy(session)
         await self._assert_inference_preconditions(effort)
         async with session.turn_lock:
             if session.start_uncertain:
@@ -488,6 +640,20 @@ class CodexAppServer:
                 "clientUserMessageId": client_message_id,
             }
             session.starting_turn = True
+            if (
+                session.agent_profile is not None
+                and effort != session.agent_profile.initial_effort
+            ):
+                # Ambiguous requests keep the escalation consumed until the
+                # supervisor reconciles the milestone-level policy.
+                session.escalation_attempted = True
+                self._milestone_escalations.add(
+                    (
+                        session.agent_profile.execution_id or "local",
+                        session.agent_profile.milestone_id,
+                        session.agent_profile.role.value,
+                    )
+                )
             try:
                 response = await self._request(
                     "turn/start", params, timeout=self.turn_start_timeout
@@ -509,6 +675,18 @@ class CodexAppServer:
                 raise
             except JsonRpcError:
                 session.starting_turn = False
+                if (
+                    session.agent_profile is not None
+                    and effort != session.agent_profile.initial_effort
+                ):
+                    session.escalation_attempted = False
+                    self._milestone_escalations.discard(
+                        (
+                            session.agent_profile.execution_id or "local",
+                            session.agent_profile.milestone_id,
+                            session.agent_profile.role.value,
+                        )
+                    )
                 self._release_turn_slot(session, client_message_id)
                 raise
             turn = response.get("turn") if isinstance(response, dict) else None
@@ -546,6 +724,14 @@ class CodexAppServer:
                 "requested_effort": effort,
                 "effective_effort_confirmed": False,
                 "service_tier": STANDARD_SERVICE_TIER,
+                "profile_id": (
+                    session.agent_profile.profile_id
+                    if session.agent_profile is not None
+                    else None
+                ),
+                "escalation_reason": (
+                    escalation_reason if session.agent_profile is not None else None
+                ),
             }
 
     async def interrupt_turn(
@@ -670,6 +856,7 @@ class CodexAppServer:
             "session_id": session.session_id,
             "thread_id": thread_id,
             "role": session.role,
+            "task_id": session.task_id,
             "workspace": str(session.workspace),
             "thread_status": thread.get("status"),
             "turns": statuses,
@@ -679,11 +866,30 @@ class CodexAppServer:
             "delegation_disable_requested": session.delegation_disable_requested,
             "native_delegation_disable_confirmed": False,
             "native_delegation_behavior_tested": False,
+            "native_delegation_violation": session.native_delegation_violation,
             "process_delegation_disable_flags_requested": (
                 session.process_delegation_disable_flags_requested
             ),
+            "native_delegation_config_requested": session.native_delegation_config_requested,
+            "hooks_inventory_checked": session.hooks_inventory_checked,
+            "hooks_policy_confirmed": session.hooks_policy_confirmed,
+            "hooks_policy_violation": session.hooks_policy_violation,
+            "configured_hook_count": session.configured_hook_count,
             "model_fallback_disable_requested": session.model_fallback_disable_requested,
             "model_fallback_disable_confirmed": False,
+            "agent_profile": (
+                profile_audit(session.agent_profile)
+                if session.agent_profile is not None
+                else None
+            ),
+            "agent_profile_confirmed": False,
+            "requested_effort": (
+                session.turns[session.active_turn_id].requested_effort
+                if session.active_turn_id in session.turns
+                else None
+            ),
+            "effective_effort_confirmed": False,
+            "escalation_attempted": session.escalation_attempted,
         }
 
     def subscribe_events(self, thread_id: str) -> CodexEventSubscription:
@@ -830,6 +1036,50 @@ class CodexAppServer:
         if response["thread"].get("id") != thread_id:
             raise SessionPolicyError("Codex returned a different thread identity")
         return response
+
+    async def _assert_no_enabled_hooks(
+        self, workspace: Path, *, thread_id: str | None = None
+    ) -> int:
+        """List hooks before starting a managed role thread; never execute them."""
+        params = {"threadId": thread_id} if thread_id else {"cwds": [str(workspace)]}
+        try:
+            response = await self._request("hooks/list", params)
+        except Exception as exc:
+            raise SessionPolicyError("Codex hook inventory could not be verified") from exc
+        data = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(data, list) or len(data) != 1:
+            raise SessionPolicyError("Codex did not return a complete hook inventory")
+        entry = data[0]
+        if not isinstance(entry, dict) or entry.get("cwd") != str(workspace):
+            raise SessionPolicyError("Codex hook inventory did not match the authorized workspace")
+        errors = entry.get("errors")
+        warnings = entry.get("warnings")
+        if not isinstance(errors, list) or not isinstance(warnings, list):
+            raise SessionPolicyError("Codex hook inventory is incomplete")
+        if errors or warnings:
+            raise SessionPolicyError("Codex hook inventory contains unresolved warnings or errors")
+        hooks = entry.get("hooks")
+        if not isinstance(hooks, list):
+            raise SessionPolicyError("Codex returned an invalid hook inventory")
+        for hook in hooks:
+            if not isinstance(hook, dict) or not isinstance(hook.get("enabled"), bool):
+                raise SessionPolicyError("Codex returned an incomplete hook entry")
+            if hook["enabled"]:
+                raise SessionPolicyError("Enabled hooks must be explicitly reviewed before use")
+        return len(hooks)
+
+    async def _refresh_session_hook_policy(self, session: ManagedSession) -> None:
+        if session.hooks_policy_violation:
+            raise SessionPolicyError("session hook policy violation is sticky")
+        try:
+            session.configured_hook_count = await self._assert_no_enabled_hooks(
+                session.workspace, thread_id=session.thread_id
+            )
+        except SessionPolicyError:
+            session.hooks_policy_confirmed = False
+            session.hooks_policy_violation = True
+            raise
+        session.hooks_policy_confirmed = True
 
     def _resolve_ambiguous_start_from_events(self, session: ManagedSession) -> None:
         candidates: dict[str, tuple[str, bool]] = {}
@@ -987,6 +1237,8 @@ class CodexAppServer:
                         parent = self._sessions.get(parent_id) if parent_id else None
                         if parent is not None and event.method == "thread/started":
                             parent.event_continuity_valid = False
+                            parent.native_delegation_violation = True
+                            self.last_error = "unmanaged_child_session_observed"
                             for subscription in tuple(parent.subscribers):
                                 subscription.invalidate(
                                     "unmanaged child session observed; reconcile before continuing"
@@ -1007,6 +1259,13 @@ class CodexAppServer:
     async def _route_session_event(
         self, session: ManagedSession, event: JsonRpcNotification
     ) -> None:
+        if session.agent_profile is not None and event.method in {
+            "hook/started",
+            "hook/completed",
+        }:
+            session.hooks_policy_confirmed = False
+            session.hooks_policy_violation = True
+            self.last_error = "unexpected_codex_hook_execution_observed"
         params = event.params if isinstance(event.params, dict) else {}
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         turn_id = turn.get("id")
@@ -1107,11 +1366,11 @@ class CodexAppServer:
         return session
 
     def _delegation_disabled_in_command(self) -> bool:
-        return (
-            "--disable" in self.command
-            and "multi_agent_v2" in self.command
-            and "multi_agent" in self.command
-        )
+        disabled = set()
+        for index, value in enumerate(self.command[:-1]):
+            if value == "--disable":
+                disabled.add(self.command[index + 1])
+        return {"multi_agent_v2", "multi_agent"}.issubset(disabled)
 
 
 def _event_thread_id(event: JsonRpcNotification) -> str | None:
@@ -1159,20 +1418,22 @@ def _verify_session_policy(
     if response.get("cwd") != str(workspace) or thread.get("cwd") != str(workspace):
         raise SessionPolicyError("Codex did not confirm the authorized workspace")
     roots = response.get("runtimeWorkspaceRoots")
-    if not isinstance(roots, list) or str(workspace) not in roots:
+    if not isinstance(roots, list) or roots != [str(workspace)]:
         raise SessionPolicyError("Codex did not confirm the runtime workspace boundary")
     policy = response.get("sandbox")
     expected_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
     if not isinstance(policy, dict) or policy.get("type") != expected_type:
         raise SessionPolicyError("Codex did not confirm the requested workspace sandbox")
+    writable_roots = policy.get("writableRoots", [])
+    if not isinstance(writable_roots, list):
+        raise SessionPolicyError("Codex returned an invalid writable workspace root list")
     if sandbox == "workspace-write":
-        writable_roots = policy.get("writableRoots", [])
-        if not isinstance(writable_roots, list) or any(
-            root != str(workspace) for root in writable_roots
-        ):
+        if writable_roots != [str(workspace)]:
             raise SessionPolicyError(
-                "Codex returned an additional writable root outside the authorized workspace"
+                "Codex did not confirm the exact authorized writable workspace root"
             )
+    elif writable_roots:
+        raise SessionPolicyError("Codex returned writable roots for a read-only session")
     if policy.get("networkAccess", False) is not False:
         raise SessionPolicyError("Codex returned an unauthorized network permission")
     return True
