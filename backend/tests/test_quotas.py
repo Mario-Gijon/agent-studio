@@ -1184,6 +1184,9 @@ async def test_both_window_thresholds_are_recorded_in_one_snapshot(tmp_path: Pat
 
     assert record["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 13
     assert record["window_progress"]["weekly"]["cumulative_account_increment_points"] == 8
+    stop_progress = record["authorizations"][0]["tracking"]["stop_progress"]
+    assert stop_progress["five_hours"]["cumulative_account_increment_points"] == 13
+    assert stop_progress["weekly"]["cumulative_account_increment_points"] == 8
     reasons = {item["reason"] for item in record["stop_causes"]}
     assert {"five_hours_budget_threshold", "weekly_budget_threshold"} <= reasons
     assert record["stop_reason"] == "five_hours_budget_threshold"

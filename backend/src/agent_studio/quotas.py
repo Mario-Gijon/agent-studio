@@ -2122,6 +2122,7 @@ class QuotaSupervisor:
                 tracking = authorization["tracking"]
                 progress = record["window_progress"]
                 had_admission = record["status"] in {"READY", "RUNNING"}
+                stop_requested_before = balance.get("stop_requested_at")
                 for duration, name in WINDOWS.items():
                     quota = windows.get(name)
                     rule = authorization["windows"].get(name)
@@ -2287,6 +2288,11 @@ class QuotaSupervisor:
                             )
                         )
                 if had_admission and record["status"] == "STOPPING":
+                    if stop_requested_before is None:
+                        # The first stop cause may have been found before the
+                        # other window was processed. Store the observation's
+                        # complete available progress only after both windows.
+                        tracking["stop_progress"] = deepcopy(progress)
                     affected.append((execution_id, record["stop_reason"] or "budget_threshold"))
                 state["executions"][execution_id] = record
             return state
