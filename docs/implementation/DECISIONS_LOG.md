@@ -181,3 +181,19 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 
 - El release 0.175.0 documenta `disable_native_tools` para ocultar herramientas nativas; el código no crea colaboración v2 cuando el flag está activo. La petición por hilo no vuelve en la respuesta, por lo que no se etiqueta como efectiva sin observación real.
 - El App Server admite un RPC `process/spawn` de cliente sin sandbox, que Agent Studio no reenvía. Terminal model-facing ejecuta en sandbox, pero puede lanzar procesos hijos dentro de sus límites. No se verificó acceso a credenciales/red ni se realizaron pruebas con la cuenta del usuario. Mantener autonomía bloqueada hasta control verificable o autorización humana del riesgo residual.
+
+## AS04-D33 — Esfuerzo vigente antes de presupuestos
+
+- El esfuerzo vigente es el máximo esfuerzo ya autorizado para rol/ejecución/hito, no el initial del manifiesto. Se rechazan downgrades; continuar con el vigente no consume una reserva nueva; otro aumento se rechaza. Dos sesiones comparten una reserva atómica. Rechazo explícito previo al envío la libera; resultado ambiguo la conserva. Una sesión renovada reutiliza el esfuerzo usado en memoria del App Server. AS.05 debe persistir este estado entre reinicios.
+
+## AS04-D34 — Cuota compartida y presupuesto explícito
+
+- El bucket `codex` y las ventanas se resuelven por `windowDurationMins` (300/10080). Eventos dispersos se fusionan solo con bucket identificado; lecturas periódicas y frescura acotada reconcilian continuidad. Snapshot de disco nunca es fresco tras reinicio.
+- Baseline, puntos, margen y reserva se proponen por ejecución y las autoriza el usuario en una llamada local separada. El plan no autoriza cuota. El control mide incremento observado de la cuenta compartida, no consumo exacto por agente. Descensos no devuelven presupuesto; cambio de reset requiere nueva autorización.
+- El gate se ejecuta en `start_turn` y vuelve a comprobarse en el lock de escritura del RPC. La pausa cierra admisión antes de reconciliar/cancelar turnos propios; solo resultado terminal reconciliado permite `PAUSED`. Fallos de persistencia bloquean e intentan cancelar, pero conservan estado no confirmado. No existe hard cap frente a latencia, trabajo en vuelo o consumo externo.
+- AS.03 fue aceptado como base para continuar con AC01/AC03 parciales. La autorización de AS.04 no acepta el riesgo cooperativo ni habilita autonomía; estos controles deben resolverse antes de AS.05.
+
+## AS04-D35 — Parada conservadora y recuperación observable
+
+- Si falla la persistencia que marca cuota/eventos como no disponibles, se cierra admisión en memoria y se programa una interrupción de mejor esfuerzo; el resultado no puede declararse durable ni `PAUSED`.
+- Si se observa un hijo nativo no gestionado, se interrumpe el turno propio controlable y se conserva `BLOCKED` por la violación; el hijo no se trata como recurso propio ni se afirma que haya terminado. Las consultas de estado no fuerzan lecturas más frecuentes que el intervalo de polling tras un fallo.

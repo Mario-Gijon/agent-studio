@@ -46,6 +46,10 @@ Settings and the local token use `XDG_CONFIG_HOME`; project and operation JSON, 
 
 AS.03 adds versioned Orchestrator, Implementer, and Validator profiles, contextual skills, strict task/result contracts, bounded command evidence, and Git tree checks for role changes. AS.03.1 hardens project IDs, full-tree Validator checks, approval assessment, escalation reservations, and permission revalidation. The App Server checks hooks and native child sessions before managed role turns. No autonomous milestone supervisor, custom hook installation, or local model is implemented. See [AS.03.1.md](docs/implementation/AS.03.1.md) for current evidence and limits.
 
+## AS.04 quota and interruption control
+
+AS.04 reads the real Codex account-wide `codex` bucket, requires fresh five-hour and weekly windows, and gates managed turn starts both before admission and before JSON-RPC dispatch. Per-execution budgets require a separate local authorization; the account-wide observed increment is not attributed to an individual agent. A stop closes admission before reconciling and interrupting owned turns. State and `usage.csv` use XDG data storage; snapshots from disk are stale after restart. See [AS.04.md](docs/implementation/AS.04.md) for the policy, endpoints, evidence, and limits. AS.05 remains unstarted and autonomy remains disabled.
+
 ## Checks
 
 ```bash
@@ -69,4 +73,4 @@ Automated protocol tests use a simulated App Server and do not consume inference
 - Current progress: `docs/implementation/STATUS.md`
 - Implementation decisions: `docs/implementation/DECISIONS_LOG.md`
 
-AS.01 and AS.02 are externally accepted. AS.03.1 is implemented and validated on `feat/agent-studio-mvp`, awaiting external review. Do not start AS.04 before that review.
+AS.01 and AS.02 are externally accepted. AS.03 is accepted as a base for AS.04 with AC01/AC03 partial. AS.04 is implemented on `feat/agent-studio-mvp`, awaiting external review. Do not start AS.05 until review and resolution of the autonomy blockers.

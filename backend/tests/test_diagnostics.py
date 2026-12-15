@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -8,10 +9,12 @@ import pytest
 from agent_studio.api import create_app
 from agent_studio.codex.app_server import CodexAppServer
 from agent_studio.codex.service import CodexDiagnostics
+from agent_studio.local_security import LocalApiToken
 
 
 class FakeCodexAppServer(CodexAppServer):
     def __init__(self) -> None:
+        super().__init__(command=("codex", "app-server"))
         self.last_error = None
         self._cli_version = "0.175.0"
         self.calls: list[str] = []
@@ -73,11 +76,11 @@ class FakeCodexAppServer(CodexAppServer):
     async def close(self) -> None:
         return None
 
-    async def read_account(self) -> dict[str, Any]:
+    async def read_account(self, *, timeout: float | None = None) -> dict[str, Any]:
         self.calls.append("account/read")
         return self.account_response
 
-    async def read_rate_limits(self) -> dict[str, Any]:
+    async def read_rate_limits(self, *, timeout: float | None = None) -> dict[str, Any]:
         self.calls.append("account/rateLimits/read")
         return self.rate_limit_response
 
@@ -134,9 +137,11 @@ async def test_quota_reader_does_not_use_an_unrelated_bucket() -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_api_exposes_only_sanitized_real_diagnostic_contract() -> None:
+async def test_local_api_exposes_only_sanitized_real_diagnostic_contract(
+    tmp_path: Path,
+) -> None:
     codex = FakeCodexAppServer()
-    app = create_app(lambda: codex)
+    app = create_app(lambda: codex, quota_data_dir=tmp_path / "quota")
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -154,3 +159,63 @@ async def test_local_api_exposes_only_sanitized_real_diagnostic_contract() -> No
     assert quotas["windows"]["weekly"]["remaining_percent"] == 69
     assert "private@example.invalid" not in str((status, model, quotas))
     assert "private-account-id" not in str(quotas)
+
+
+@pytest.mark.asyncio
+async def test_budget_mutations_require_local_origin_and_csrf_token(tmp_path: Path) -> None:
+    app = create_app(lambda: FakeCodexAppServer(), quota_data_dir=tmp_path / "quota")
+    origin = "http://127.0.0.1:5173"
+    budget_body = {
+        "execution_id": "EX.01",
+        "project_id": "PROJECT.01",
+        "plan_hash": "a" * 64,
+        "five_hours": {
+            "mode": "additional",
+            "limit_points": 15,
+            "margin_points": 3,
+            "minimum_remaining_points": None,
+        },
+        "weekly": {
+            "mode": "additional",
+            "limit_points": 10,
+            "margin_points": 3,
+            "minimum_remaining_points": None,
+        },
+    }
+    async with app.router.lifespan_context(app):
+        app.state.local_token = LocalApiToken(tmp_path / "config" / "local-token")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            no_origin = await client.post("/api/v1/budgets/proposals", json=budget_body)
+            no_token = await client.post(
+                "/api/v1/budgets/proposals",
+                json=budget_body,
+                headers={"Origin": origin},
+            )
+            token_response = await client.get(
+                "/api/v1/local-token", headers={"Origin": origin}
+            )
+            token = token_response.json()["token"]
+            headers = {"Origin": origin, "X-Agent-Studio-Token": token}
+            proposal_response = await client.post(
+                "/api/v1/budgets/proposals", json=budget_body, headers=headers
+            )
+            proposal = proposal_response.json()
+            authorization_response = await client.post(
+                "/api/v1/budgets/EX.01/authorize",
+                json={"proposal_id": proposal["proposal_id"], "digest": proposal["digest"]},
+                headers=headers,
+            )
+            pause_response = await client.post(
+                "/api/v1/budgets/EX.01/pause",
+                json={"reason": "manual_pause"},
+                headers=headers,
+            )
+
+    assert no_origin.status_code == 403
+    assert no_token.status_code == 403
+    assert proposal_response.status_code == 201
+    assert authorization_response.status_code == 200
+    assert authorization_response.json()["status"] == "READY"
+    assert pause_response.status_code == 200
+    assert pause_response.json()["status"] == "PAUSED"

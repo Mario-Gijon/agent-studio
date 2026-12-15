@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agent_studio.codex.app_server import ALLOWED_EFFORTS, CODEX_MODEL, CodexAppServer
+from agent_studio.quotas import QuotaDataError, normalize_rate_limits
 
 
 class CodexDiagnostics:
@@ -45,9 +46,7 @@ class CodexDiagnostics:
             provider = account.get("type")
             plan = account.get("planType") if provider == "chatgpt" else None
             safe_provider = (
-                provider
-                if provider in {"chatgpt", "apiKey", "amazonBedrock", "gcp"}
-                else "other"
+                provider if provider in {"chatgpt", "apiKey", "amazonBedrock", "gcp"} else "other"
             )
             auth = {
                 "state": "authenticated",
@@ -67,8 +66,7 @@ class CodexDiagnostics:
         supported_efforts = [
             option.get("reasoningEffort")
             for option in model.get("supportedReasoningEfforts", [])
-            if isinstance(option, dict)
-            and option.get("reasoningEffort") in ALLOWED_EFFORTS
+            if isinstance(option, dict) and option.get("reasoningEffort") in ALLOWED_EFFORTS
         ]
         return {
             "available": not model.get("hidden", False),
@@ -92,63 +90,36 @@ class CodexDiagnostics:
                 "reason": "codex_disconnected",
             }
         raw = await self.app_server.read_rate_limits()
-        by_limit_id = raw.get("rateLimitsByLimitId")
-        if isinstance(by_limit_id, dict):
-            snapshot = by_limit_id.get("codex")
-        else:
-            # Compatibility with the 0.175.0 single-bucket response shape.
-            snapshot = raw.get("rateLimits")
-        if not isinstance(snapshot, dict):
+        try:
+            snapshot = normalize_rate_limits(raw, source="read")
+        except QuotaDataError as exc:
             return {
                 "available": False,
                 "bucket": "codex",
                 "ordinary_usage_allowed": raw.get("ordinaryUsageAllowed"),
                 "windows": {"five_hours": None, "weekly": None},
                 "sampled_at": _now_iso(),
-                "reason": "codex_bucket_unavailable",
+                "reason": "codex_bucket_unavailable"
+                if "bucket" in str(exc)
+                else "required_window_unavailable",
             }
-
-        windows: dict[int, dict[str, Any] | None] = {300: None, 10080: None}
-        for key in ("primary", "secondary"):
-            window = snapshot.get(key)
-            if not isinstance(window, dict):
-                continue
-            duration = window.get("windowDurationMins")
-            if duration not in windows:
-                continue
-            windows[duration] = _sanitize_window(window)
-
-        mapped = {"five_hours": windows[300], "weekly": windows[10080]}
+        mapped = snapshot["windows"]
+        ordinary = snapshot["ordinary_usage_allowed"]
         missing = [name for name, value in mapped.items() if value is None]
         return {
-            "available": not missing,
+            "available": not missing and ordinary is True,
             "bucket": "codex",
-            "ordinary_usage_allowed": raw.get("ordinaryUsageAllowed"),
+            "ordinary_usage_allowed": ordinary,
             "windows": mapped,
-            "sampled_at": _now_iso(),
-            "reason": "required_window_unavailable" if missing else None,
+            "sampled_at": snapshot["observed_at"],
+            "reason": (
+                "ordinary_usage_not_authorized"
+                if ordinary is not True
+                else "required_window_unavailable"
+                if missing
+                else None
+            ),
         }
-
-
-def _sanitize_window(raw: dict[str, Any]) -> dict[str, Any] | None:
-    used = raw.get("usedPercent")
-    if not isinstance(used, int) or isinstance(used, bool) or not 0 <= used <= 100:
-        return None
-    duration = raw.get("windowDurationMins")
-    reset = raw.get("resetsAt")
-    reset_iso = None
-    if isinstance(reset, int) and not isinstance(reset, bool):
-        try:
-            reset_iso = datetime.fromtimestamp(reset, UTC).isoformat()
-        except (OverflowError, OSError, ValueError):
-            reset_iso = None
-    return {
-        "used_percent": used,
-        "remaining_percent": 100 - used,
-        "window_duration_minutes": duration,
-        "resets_at": reset_iso,
-    }
-
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()

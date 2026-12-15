@@ -1,0 +1,35 @@
+# AS.04 — Cuotas, presupuestos e interrupciones
+
+**Estado:** implementado; pendiente de revisión externa. Base revisada: `151e76eea41f398eba83fb8cc5a52b45ac4ad1fb`. La corrección separada de esfuerzo vigente está en `d846a1c746ddce4cb8181afc2909032028386b1`.
+
+## Servicio y política
+
+- `QuotaSupervisor` consulta `account/read` y `account/rateLimits/read`, y la barrera del runtime vuelve a comprobar cuenta ChatGPT, uso ordinario, catálogo Luna y esfuerzo antes de iniciar un turno. Se mantiene el tier `default`, sin Fast ni fallback. La efectividad del esfuerzo no se afirma: el contrato no la confirma.
+- El normalizador usa `rateLimitsByLimitId.codex` (o la respuesta heredada de un único bucket) y clasifica las ventanas por 300/10080 minutos. Rechaza datos ausentes, duplicados, inválidos o con reset incoherente; no convierte valores desconocidos en cero ni conserva identificadores/payloads de cuenta.
+- `account/rateLimits/updated` es una actualización dispersa. Se incorpora solo si identifica `limitId=codex`; los eventos desordenados frente a una lectura posterior no la reemplazan. Ante pérdida de continuidad se bloquea, reconcilia con lecturas completas y vuelve a consultar. Además hay polling cada 60 s, antigüedad máxima 120 s, timeout de 5 s y dos intentos acotados. Consultas de estado fallidas se limitan al mismo intervalo. La frescura usa reloj monotónico; snapshots recuperados del disco empiezan obsoletos.
+- Cada ejecución recibe propuesta y autorización separadas. El digest enlaza ejecución, proyecto, plan/hash, baseline real y ambas reglas. Autorizar exige Origin local, token CSRF y que las ventanas no hayan cambiado desde la propuesta. Cada ventana admite puntos adicionales o toda la cuota ordinaria, margen inicial 3 pp editable y reserva restante. El umbral es `max(0, B - M)`; también se detiene si restante `<= reserva + margen`. No hay renovación automática.
+- Los incrementos son **consumo observado de la cuenta durante la ejecución**; no se atribuyen a agente, tarea o turno. Una bajada de porcentaje no devuelve presupuesto. Un `resetsAt` distinto bloquea y exige una nueva autorización explícita.
+- El runtime cierra admisión tanto antes de reservar el turno como justo antes de escribir el JSON-RPC `turn/start`. El segundo guard vuelve a comprobar estado, frescura, eventos, identidad e intención persistida bajo el lock de escritura del transporte. Inicio ambiguo conserva ID y estado para reconciliar; no se reintenta.
+
+## Pausa y persistencia
+
+- Estados persistidos: `READY`, `RUNNING`, `STOPPING`, `PAUSED`, `INTERRUPTION_UNCONFIRMED` y `BLOCKED`. El supervisor bloquea primero nuevos turnos y luego espera inicios pendientes, reconcilia e interrumpe solo sesiones/turnos que pertenecen a la ejecución.
+- `PAUSED` exige evidencia terminal del turno objetivo y ausencia de trabajo activo/ambiguo en todas las sesiones gestionadas. Aceptación de `turn/interrupt` sin evento terminal no basta. Si se observa un hijo no gestionado, se interrumpe el turno de la sesión propia cuando es controlable, pero la ejecución queda `BLOCKED` por la violación y no se afirma que el hijo haya terminado. Una desconexión o pérdida de propiedad queda no confirmada. No se termina ningún proceso Codex externo.
+- Estado versionado JSON y `usage.csv` viven bajo `XDG_DATA_HOME/agent-studio/`; no se guardan credenciales ni datos de cuenta. JSON usa `AtomicJsonStore`; CSV usa lock de proceso/hilo, modo privado y límite de 5 MiB. Si el CSV no puede crecer o el estado no puede persistirse, se cierra admisión y se intenta interrumpir en memoria; el resultado sigue no confirmado porque no pudo quedar durable. También un fallo al marcar una lectura/eventos como no disponibles cierra admisión antes del intento de interrupción. Un reinicio convierte trabajo `RUNNING` en no confirmado y no reanuda automáticamente.
+- API: `/api/v1/quotas/status`, `/api/v1/budgets/proposals`, `/api/v1/budgets/{id}`, `/authorize`, `/pause` y `/resume`; `/api/v1/codex/quotas` conserva la vista de diagnóstico. Las mutaciones requieren protección local Origin/token. El frontend no cambió.
+
+## Evidencia, límites y criterios
+
+- Se validó una vez el App Server local 0.175.0 mediante lecturas sin inferencia: transporte conectado, snapshot del bucket codex con ambas ventanas y Luna disponible. Se imprimieron solo indicadores booleanos; no se conservaron ni publicaron porcentajes, reinicios o datos de cuenta. **Turnos reales nuevos: 0.** Se reutiliza la evidencia de cancelación individual real de AS.01.1.
+- Las pruebas nuevas usan datos sintéticos y cubren normalización, eventos duplicados/antiguos, propuestas/autorización, umbrales de ambas ventanas, margen/reserva, cuota completa, decremento sin reembolso, reset, gates de inicio/envío, desconexión, pausa/reanudación, varias sesiones propias, sesión externa intacta, hijo no gestionado, fallo de persistencia, reinicio y CSV concurrente.
+- Los porcentajes de cuenta se actualizan por polling/eventos y puede haber consumo externo o inferencia en vuelo; no existe un hard cap exacto. Los eventos no son un log durable. Si el estado local se vuelve ilegible, no se puede recuperar propiedad entre procesos; se mantiene bloqueado. Procesos externos al App Server y uso de credenciales por esos procesos siguen fuera de la observabilidad demostrada.
+- **AS04-AC01 — Cumplido con límite:** contrato 0.175.0 comprobado sin inferencia; mapeo de dos ventanas y eventos sintéticos cubiertos. La frescura de respuestas reales no equivale a una garantía de cuota reservada.
+- **AS04-AC02 — Cumplido:** fórmula preventiva, ventanas, todo incluido, límite pequeño, reserva, consumo compartido y primera condición cubierta por simulación.
+- **AS04-AC03 — Cumplido:** reset, stale, ventana inválida, uso ordinario false/null, desconexión y lectura/evento fuera de orden bloquean inicios; el baseline histórico no se reembolsa.
+- **AS04-AC04 — Cumplido con límite:** pruebas simuladas confirman pausa de varias sesiones propias, no confirmación sin terminal, desconexión y bloqueo por hijo no gestionado; cancelación individual real se reutiliza de AS.01.1. No se hicieron turnos nuevos ni se pretende controlar procesos externos.
+- **AS04-AC05 — Cumplido:** pausa/reanudación manual solo con reconciliación, cuota fresca y presupuesto vigente; no se renueva ni inicia trabajo automáticamente. No se modifica el worktree.
+- **AS04-AC06 — Cumplido por simulación y suite:** regresiones de política, persistencia, fallos de escritura, hijos no gestionados y runtime; `./scripts/check.sh` pasó con 175 pruebas backend, Ruff, TypeScript, oxlint, build Vite y diff checks. No se consumió cuota con inferencia.
+
+## Responsabilidades posteriores
+
+AS.05 integrará estos gates con el supervisor de ejecuciones, ownership y recuperación entre procesos, y deberá conservar la autorización del presupuesto y los escalados. La persistencia aquí cubre cuota/pausa, no el motor definitivo de ejecuciones. La autonomía permanece deshabilitada: el riesgo de procesos externos y el esfuerzo efectivo no confirmado de AS.03 no han sido aceptados ni resueltos por esta autorización de desarrollo.

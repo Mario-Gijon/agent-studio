@@ -32,6 +32,10 @@ class JsonRpcTimeoutError(TimeoutError):
     """A JSON-RPC request did not receive a response in time."""
 
 
+class JsonRpcPreSendError(RuntimeError):
+    """A local policy guard rejected a request before any bytes were written."""
+
+
 class JsonRpcError(RuntimeError):
     def __init__(self, code: int, message: str, data: JsonValue = None) -> None:
         super().__init__(message)
@@ -44,6 +48,7 @@ class JsonRpcError(RuntimeError):
 class JsonRpcNotification:
     method: str
     params: JsonValue
+    received_monotonic: float | None = None
 
 
 class JsonRpcClient:
@@ -133,6 +138,7 @@ class JsonRpcClient:
         params: JsonValue | None = None,
         *,
         timeout: float | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> JsonValue:
         self._require_healthy_process()
         self._next_id += 1
@@ -144,7 +150,7 @@ class JsonRpcClient:
             message["params"] = params
 
         try:
-            await self._write(message)
+            await self._write(message, before_send=before_send)
             request_timeout = self.request_timeout if timeout is None else timeout
             try:
                 return await asyncio.wait_for(future, request_timeout)
@@ -255,6 +261,7 @@ class JsonRpcClient:
         message: Mapping[str, JsonValue],
         *,
         allow_closed: bool = False,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         process = self._process
         if process is None or process.stdin is None or process.returncode is not None:
@@ -264,6 +271,13 @@ class JsonRpcClient:
 
         encoded = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         async with self._write_lock:
+            if before_send is not None:
+                try:
+                    before_send()
+                except Exception as exc:
+                    raise JsonRpcPreSendError(
+                        "local request policy rejected the JSON-RPC operation"
+                    ) from exc
             try:
                 process.stdin.write(encoded)
                 await process.stdin.drain()
@@ -351,7 +365,11 @@ class JsonRpcClient:
 
         if self._reader_error is not None:
             return
-        notification = JsonRpcNotification(method=method, params=params)
+        notification = JsonRpcNotification(
+            method=method,
+            params=params,
+            received_monotonic=asyncio.get_running_loop().time(),
+        )
         if self._notifications.full():
             self._mark_reader_failed(
                 JsonRpcEventOverflowError(

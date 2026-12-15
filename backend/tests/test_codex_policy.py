@@ -55,13 +55,25 @@ class RecordingAppServer(CodexAppServer):
         self.release_start_response = asyncio.Event()
         self.interrupt_emits_terminal = True
         self.enabled_hook = False
+        self.turn_start_gate = lambda *_args, **_kwargs: None
+        self.turn_start_dispatch_guard = lambda *_args, **_kwargs: None
+        self.turn_start_result_handler = lambda *_args, **_kwargs: None
+        self.session_registered_handler = lambda *_args, **_kwargs: None
         self.preflight: dict[str, Any] = {
             "account": {"account": {"type": "chatgpt"}},
             "limits": {
                 "ordinaryUsageAllowed": True,
                 "rateLimits": {
-                    "primary": {"windowDurationMins": 300, "usedPercent": 10},
-                    "secondary": {"windowDurationMins": 10080, "usedPercent": 20},
+                    "primary": {
+                        "windowDurationMins": 300,
+                        "usedPercent": 10,
+                        "resetsAt": 2_000_000_000,
+                    },
+                    "secondary": {
+                        "windowDurationMins": 10080,
+                        "usedPercent": 20,
+                        "resetsAt": 2_000_000_000,
+                    },
                 },
             },
             "model": {
@@ -81,9 +93,16 @@ class RecordingAppServer(CodexAppServer):
         return True
 
     async def _request(
-        self, method: str, params: Any = None, *, timeout: float | None = None
+        self,
+        method: str,
+        params: Any = None,
+        *,
+        timeout: float | None = None,
+        before_send=None,
     ) -> Any:
         params = params or {}
+        if before_send is not None:
+            before_send()
         self.calls.append((method, params))
         if method == "account/read":
             return self.preflight["account"]
@@ -141,8 +160,8 @@ class RecordingAppServer(CodexAppServer):
                 "workspace-write": "workspaceWrite",
                 "danger-full-access": "dangerFullAccess",
             }[params["sandbox"]]
-            requested_roots = params["config"].get("sandbox_workspace_write", {}).get(
-                "writable_roots", [cwd]
+            requested_roots = (
+                params["config"].get("sandbox_workspace_write", {}).get("writable_roots", [cwd])
             )
             sandbox_policy = {
                 "type": sandbox_type,
@@ -154,13 +173,13 @@ class RecordingAppServer(CodexAppServer):
                     else []
                 ),
                 "networkAccess": (
-                    not params["config"].get("sandbox_workspace_write", {}).get(
-                        "network_access", False
-                    )
+                    not params["config"]
+                    .get("sandbox_workspace_write", {})
+                    .get("network_access", False)
                     if self.invalid_network_policy
-                    else params["config"].get("sandbox_workspace_write", {}).get(
-                        "network_access", False
-                    )
+                    else params["config"]
+                    .get("sandbox_workspace_write", {})
+                    .get("network_access", False)
                 ),
             }
             if sandbox_type == "dangerFullAccess":
@@ -200,15 +219,17 @@ class RecordingAppServer(CodexAppServer):
                 "danger-full-access": "dangerFullAccess",
             }[params["sandbox"]]
             runtime_roots = params["runtimeWorkspaceRoots"]
-            requested_roots = params["config"].get("sandbox_workspace_write", {}).get(
-                "writable_roots", runtime_roots
+            requested_roots = (
+                params["config"]
+                .get("sandbox_workspace_write", {})
+                .get("writable_roots", runtime_roots)
             )
             sandbox_policy = {
                 "type": sandbox_type,
                 "writableRoots": requested_roots if sandbox_type == "workspaceWrite" else [],
-                "networkAccess": params["config"].get("sandbox_workspace_write", {}).get(
-                    "network_access", False
-                ),
+                "networkAccess": params["config"]
+                .get("sandbox_workspace_write", {})
+                .get("network_access", False),
             }
             if sandbox_type == "dangerFullAccess":
                 sandbox_policy = {"type": sandbox_type}
@@ -360,14 +381,22 @@ async def test_preflight_rejects_non_chatgpt_auth_and_unavailable_effort(tmp_pat
     assert not any(method == "turn/start" for method, _ in server.calls)
 
 
+@pytest.mark.parametrize("ordinary", [False, None])
 @pytest.mark.asyncio
-async def test_preflight_rejects_when_ordinary_usage_is_not_authorized(tmp_path: Path) -> None:
+async def test_preflight_rejects_when_ordinary_usage_is_not_authorized(
+    tmp_path: Path, ordinary: bool | None
+) -> None:
     server = RecordingAppServer()
     session = await server.create_session(tmp_path)
-    server.preflight["limits"]["ordinaryUsageAllowed"] = False
+    failures: list[tuple[str, str]] = []
+    server.inference_preflight_failure_handler = lambda target, reason: failures.append(
+        (target.thread_id, reason)
+    )
+    server.preflight["limits"]["ordinaryUsageAllowed"] = ordinary
     with pytest.raises(SessionPolicyError, match="ordinary usage"):
         await server.start_turn(session.thread_id, "task", effort="low")
     assert not any(method == "turn/start" for method, _ in server.calls)
+    assert failures == [(session.thread_id, "ordinary_usage_not_authorized")]
 
 
 @pytest.mark.asyncio
@@ -484,22 +513,21 @@ async def test_history_and_late_terminal_events_cannot_release_another_active_tu
     with pytest.raises(SessionPolicyError, match="concurrency limit"):
         await server.start_turn(b.thread_id, "still blocked after stale events", effort="low")
 
-    assert [
-        params["threadId"]
-        for method, params in server.calls
-        if method == "turn/start"
-    ] == [a.thread_id, a.thread_id]
+    assert [params["threadId"] for method, params in server.calls if method == "turn/start"] == [
+        a.thread_id,
+        a.thread_id,
+    ]
 
     await _complete_turn(server, a, second["turn_id"])
     assert a.turn_slot_token is None
 
     turn_b = await server.start_turn(b.thread_id, "second", effort="low")
     assert turn_b["status"] == "inProgress"
-    assert [
-        params["threadId"]
-        for method, params in server.calls
-        if method == "turn/start"
-    ] == [a.thread_id, a.thread_id, b.thread_id]
+    assert [params["threadId"] for method, params in server.calls if method == "turn/start"] == [
+        a.thread_id,
+        a.thread_id,
+        b.thread_id,
+    ]
 
 
 @pytest.mark.asyncio
@@ -610,9 +638,7 @@ async def test_profiled_role_session_requests_native_tool_disable_and_explicit_p
 ) -> None:
     server = RecordingAppServer()
     profile = _agent_profile()
-    session = await server.create_agent_session(
-        tmp_path, profile, task_id="profiled-session"
-    )
+    session = await server.create_agent_session(tmp_path, profile, task_id="profiled-session")
     params = _session_config(server)
     assert session.role == "implementer"
     assert session.task_id == "profiled-session"
@@ -745,9 +771,7 @@ async def test_profiled_session_fails_before_thread_creation_without_process_dis
     server = RecordingAppServer()
     server.command = ("codex", "app-server")
     with pytest.raises(SessionPolicyError, match="disabled at process startup"):
-        await server.create_agent_session(
-            tmp_path, _agent_profile(), task_id="no-process-flags"
-        )
+        await server.create_agent_session(tmp_path, _agent_profile(), task_id="no-process-flags")
     assert server.calls == []
 
 
@@ -788,9 +812,7 @@ async def test_profiled_session_rechecks_forged_permission_before_hooks_or_threa
     profile = _agent_profile()
     widened = replace(profile, permission=replace(profile.permission, sandbox="danger-full-access"))
     with pytest.raises(SessionPolicyError, match="profile is not authorized"):
-        await server.create_agent_session(
-            tmp_path, widened, task_id="forged-permission"
-        )
+        await server.create_agent_session(tmp_path, widened, task_id="forged-permission")
     assert server.calls == []
 
 
@@ -856,9 +878,7 @@ async def test_profiled_session_fails_closed_when_unknown_hooks_are_enabled(tmp_
     server = RecordingAppServer()
     server.enabled_hook = True
     with pytest.raises(SessionPolicyError, match="Enabled hooks"):
-        await server.create_agent_session(
-            tmp_path, _agent_profile(), task_id="hook-blocked"
-        )
+        await server.create_agent_session(tmp_path, _agent_profile(), task_id="hook-blocked")
     assert [method for method, _ in server.calls] == ["hooks/list"]
 
 
@@ -878,18 +898,14 @@ async def test_profiled_session_fails_closed_when_hook_inventory_is_incomplete(
 
     monkeypatch.setattr(server, "_request", incomplete_inventory)
     with pytest.raises(SessionPolicyError, match="inventory is incomplete"):
-        await server.create_agent_session(
-            tmp_path, _agent_profile(), task_id="incomplete-hooks"
-        )
+        await server.create_agent_session(tmp_path, _agent_profile(), task_id="incomplete-hooks")
     assert server.calls == []
 
 
 @pytest.mark.asyncio
 async def test_profiled_turn_rechecks_thread_hooks_before_inference(tmp_path: Path) -> None:
     server = RecordingAppServer()
-    session = await server.create_agent_session(
-        tmp_path, _agent_profile(), task_id="hook-recheck"
-    )
+    session = await server.create_agent_session(tmp_path, _agent_profile(), task_id="hook-recheck")
     server.enabled_hook = True
     with pytest.raises(SessionPolicyError, match="Enabled hooks"):
         await server.start_turn(session.thread_id, "blocked before turn", effort="high")
@@ -902,9 +918,7 @@ async def test_observed_hook_execution_is_sticky_and_blocks_future_turns(
     tmp_path: Path, hook_event: str
 ) -> None:
     server = RecordingAppServer()
-    session = await server.create_agent_session(
-        tmp_path, _agent_profile(), task_id="hook-event"
-    )
+    session = await server.create_agent_session(tmp_path, _agent_profile(), task_id="hook-event")
     await server._route_session_event(
         session,
         JsonRpcNotification(
@@ -992,13 +1006,17 @@ async def test_escalation_is_reserved_atomically_across_sessions(tmp_path: Path)
             self.read_count = 0
             self.both_reading = asyncio.Event()
 
-        async def _request(self, method: str, params: Any = None, *, timeout=None) -> Any:
+        async def _request(
+            self, method: str, params: Any = None, *, timeout=None, before_send=None
+        ) -> Any:
             if method == "thread/read" and params.get("includeTurns") is True:
                 self.read_count += 1
                 if self.read_count == 2:
                     self.both_reading.set()
                 await self.both_reading.wait()
-            return await super()._request(method, params, timeout=timeout)
+            return await super()._request(
+                method, params, timeout=timeout, before_send=before_send
+            )
 
     server = BarrierServer()
     workspace_a = tmp_path / "a"

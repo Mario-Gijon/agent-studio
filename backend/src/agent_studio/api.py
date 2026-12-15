@@ -7,6 +7,7 @@ import binascii
 import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -44,6 +45,7 @@ from agent_studio.projects.registry import (
 )
 from agent_studio.projects.service import PreparationError, PreparationService, ProjectPlanService
 from agent_studio.projects.state import OperationStore
+from agent_studio.quotas import BudgetPolicyError, QuotaSupervisor
 from agent_studio.storage import StorageError
 
 ServerFactory = Callable[[], CodexAppServer]
@@ -113,7 +115,35 @@ class SettingsPatch(StrictModel):
     protected_branches: list[str] | None = Field(default=None, max_length=128)
 
 
-def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
+class WindowBudgetRequest(StrictModel):
+    mode: str = Field(pattern=r"^(additional|all)$")
+    limit_points: float | None = Field(default=None, ge=0, le=100)
+    margin_points: float = Field(default=3, ge=0, le=100)
+    minimum_remaining_points: float | None = Field(default=None, ge=0, le=100)
+
+
+class BudgetProposalRequest(StrictModel):
+    execution_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    project_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    plan_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    five_hours: WindowBudgetRequest
+    weekly: WindowBudgetRequest
+
+
+class BudgetAuthorizeRequest(StrictModel):
+    proposal_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class BudgetPauseRequest(StrictModel):
+    reason: str = Field(default="manual_pause", pattern=r"^manual_pause$")
+
+
+def create_app(
+    server_factory: ServerFactory = CodexAppServer,
+    *,
+    quota_data_dir: Path | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         projects = ProjectRegistry()
@@ -133,14 +163,24 @@ def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
         server = server_factory()
         app.state.codex_server = server
         app.state.codex_diagnostics = CodexDiagnostics(server)
+        quota = QuotaSupervisor(server, data_dir=quota_data_dir)
+        app.state.quotas = quota
+        server.session_registered_handler = quota.register_session
+        server.turn_start_gate = quota.before_turn_start
+        server.turn_start_dispatch_guard = quota.before_turn_send
+        server.turn_start_result_handler = quota.turn_start_result
+        server.session_violation_handler = quota.record_session_violation
+        server.inference_preflight_failure_handler = quota.preflight_failure
         try:
             await server.start()
         except CodexUnavailableError:
             # Local project operations work without a running Codex CLI.
             pass
         try:
+            await quota.start()
             yield
         finally:
+            await quota.close()
             await server.close()
 
     app = FastAPI(title="Agent Studio local API", version="0.2.0", lifespan=lifespan)
@@ -196,9 +236,76 @@ def create_app(server_factory: ServerFactory = CodexAppServer) -> FastAPI:
     @app.get("/api/v1/codex/quotas")
     async def codex_quotas(request: Request) -> dict[str, Any]:
         try:
-            return await _diagnostics(request).quotas()
+            return await request.app.state.quotas.status(refresh_if_stale=True)
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Codex quota data is unavailable") from exc
+
+    @app.get("/api/v1/quotas/status")
+    async def quota_status(request: Request) -> dict[str, Any]:
+        return await request.app.state.quotas.status(refresh_if_stale=True)
+
+    @app.post("/api/v1/budgets/proposals", status_code=201)
+    async def propose_budget(body: BudgetProposalRequest, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.quotas.propose_budget(
+                execution_id=body.execution_id,
+                project_id=body.project_id,
+                plan_hash=body.plan_hash,
+                windows={
+                    "five_hours": body.five_hours.model_dump(),
+                    "weekly": body.weekly.model_dump(),
+                },
+            )
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503, detail="Local quota storage is unavailable"
+            ) from exc
+
+    @app.post("/api/v1/budgets/{execution_id}/authorize")
+    async def authorize_budget(
+        execution_id: str, body: BudgetAuthorizeRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.quotas.authorize_budget(
+                execution_id, body.proposal_id, body.digest
+            )
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503, detail="Local quota storage is unavailable"
+            ) from exc
+
+    @app.get("/api/v1/budgets/{execution_id}")
+    def get_budget(execution_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return request.app.state.quotas.execution(execution_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Budget was not found") from exc
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/budgets/{execution_id}/pause")
+    async def pause_budget(
+        execution_id: str, body: BudgetPauseRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.quotas.request_stop(execution_id, body.reason)
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/budgets/{execution_id}/resume")
+    async def resume_budget(execution_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.quotas.resume(execution_id)
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/v1/projects")
     def list_projects(request: Request) -> dict[str, Any]:

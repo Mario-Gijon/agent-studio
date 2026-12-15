@@ -13,6 +13,7 @@ from agent_studio.codex.rpc import (
     JsonRpcDisconnectedError,
     JsonRpcError,
     JsonRpcEventOverflowError,
+    JsonRpcPreSendError,
     JsonRpcProtocolError,
     JsonRpcTimeoutError,
 )
@@ -43,6 +44,40 @@ async def test_concurrent_requests_correlate_responses_out_of_order(
         )
         assert first == {"value": "first"}
         assert second == {"value": "second"}
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_pre_send_guard_rechecks_policy_after_waiting_for_transport_write_lock(
+    fake_server_command: tuple[str, ...],
+) -> None:
+    client = JsonRpcClient(fake_server_command, request_timeout=1)
+    await client.start()
+    admission_open = True
+
+    def guard() -> None:
+        if not admission_open:
+            raise RuntimeError("admission closed")
+
+    await client._write_lock.acquire()
+    try:
+        request = asyncio.create_task(
+            client.request("test/ping", {}, before_send=guard)
+        )
+        for _ in range(100):
+            if client.pending_count:
+                break
+            await asyncio.sleep(0.001)
+        assert client.pending_count == 1
+        admission_open = False
+    finally:
+        client._write_lock.release()
+    try:
+        with pytest.raises(JsonRpcPreSendError):
+            await request
+        assert client.pending_count == 0
+        assert client.is_running
     finally:
         await client.close()
 

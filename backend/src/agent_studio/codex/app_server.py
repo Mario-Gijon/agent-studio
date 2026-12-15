@@ -27,10 +27,12 @@ from agent_studio.codex.rpc import (
     JsonRpcClient,
     JsonRpcError,
     JsonRpcNotification,
+    JsonRpcPreSendError,
     JsonRpcTimeoutError,
     JsonRpcTransportError,
     ServerRequestHandler,
 )
+from agent_studio.quotas import QuotaDataError, normalize_rate_limits
 
 CODEX_MODEL = "gpt-6-luna"
 STANDARD_SERVICE_TIER = "default"
@@ -47,6 +49,12 @@ DEFAULT_COMMAND = (
     "multi_agent",
 )
 TurnEventHandler = Callable[[JsonRpcNotification], Awaitable[None]]
+SessionRegisteredHandler = Callable[["ManagedSession"], None]
+TurnStartGate = Callable[["ManagedSession", str, dict[str, Any], str, float], None]
+TurnStartResultHandler = Callable[["ManagedSession", str, str | None, str], None]
+TurnStartDispatchGuard = Callable[["ManagedSession", str, str], None]
+SessionViolationHandler = Callable[["ManagedSession", str], None]
+InferencePreflightFailureHandler = Callable[["ManagedSession", str], None]
 TERMINAL_TURN_STATES = frozenset({"completed", "interrupted", "failed"})
 GLOBAL_METHOD_PREFIXES = ("account/", "model/", "config/", "deprecation/")
 
@@ -197,10 +205,15 @@ class CodexAppServer:
         self._unmatched_events: deque[JsonRpcNotification] = deque()
         self._sessions: dict[str, ManagedSession] = {}
         self._sessions_by_local_id: dict[str, ManagedSession] = {}
-        self._milestone_escalations: dict[
-            tuple[str, str, str], EscalationReservation
-        ] = {}
+        self._milestone_escalations: dict[tuple[str, str, str], EscalationReservation] = {}
         self._escalation_lock = asyncio.Lock()
+        self.session_registered_handler: SessionRegisteredHandler | None = None
+        self.turn_start_gate: TurnStartGate | None = None
+        self.turn_start_result_handler: TurnStartResultHandler | None = None
+        self.turn_start_dispatch_guard: TurnStartDispatchGuard | None = None
+        self.session_violation_handler: SessionViolationHandler | None = None
+        self.inference_preflight_failure_handler: InferencePreflightFailureHandler | None = None
+        self.latest_quota_event_monotonic: float | None = None
         self._event_lock = asyncio.Lock()
         self._closing = False
 
@@ -309,25 +322,32 @@ class CodexAppServer:
         self._global_events.close("owned App Server closed")
 
     async def _request(
-        self, method: str, params: Any = None, *, timeout: float | None = None
+        self,
+        method: str,
+        params: Any = None,
+        *,
+        timeout: float | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:
         rpc = self._rpc
         if not self.connected or rpc is None:
             self.last_error = rpc.transport_error if rpc is not None else "disconnected"
             raise CodexUnavailableError("Codex App Server transport is unavailable")
         try:
-            return await rpc.request(method, params, timeout=timeout)
+            return await rpc.request(
+                method, params, timeout=timeout, before_send=before_send
+            )
         except Exception:
             if not rpc.is_running:
                 self.last_error = rpc.transport_error or "disconnected"
             raise
 
-    async def read_account(self) -> dict[str, Any]:
-        response = await self._request("account/read", {"refreshToken": False})
+    async def read_account(self, *, timeout: float | None = None) -> dict[str, Any]:
+        response = await self._request("account/read", {"refreshToken": False}, timeout=timeout)
         return response if isinstance(response, dict) else {}
 
-    async def read_rate_limits(self) -> dict[str, Any]:
-        response = await self._request("account/rateLimits/read", {})
+    async def read_rate_limits(self, *, timeout: float | None = None) -> dict[str, Any]:
+        response = await self._request("account/rateLimits/read", {}, timeout=timeout)
         return response if isinstance(response, dict) else {}
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -364,9 +384,7 @@ class CodexAppServer:
             except AgentConfigurationError as exc:
                 raise SessionPolicyError("resolved agent profile is not authorized") from exc
         workdir = _absolute_directory(cwd)
-        if task_id is not None and not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", task_id
-        ):
+        if task_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", task_id):
             raise SessionPolicyError("task identity is invalid")
         if not role or len(role) > 40:
             raise ValueError("role must be a short non-empty label")
@@ -442,9 +460,7 @@ class CodexAppServer:
         }
         if agent_profile is not None:
             params["developerInstructions"] = agent_profile.developer_instructions
-        response = await self._request(
-            "thread/start", params
-        )
+        response = await self._request("thread/start", params)
         thread = response.get("thread") if isinstance(response, dict) else None
         thread_id = thread.get("id") if isinstance(thread, dict) else None
         if not isinstance(thread_id, str) or not thread_id:
@@ -486,15 +502,11 @@ class CodexAppServer:
             hooks_inventory_checked=agent_profile is not None,
             hooks_policy_confirmed=agent_profile is not None,
             configured_hook_count=configured_hook_count,
-            current_effort=(
-                agent_profile.initial_effort if agent_profile is not None else None
-            ),
+            current_effort=(agent_profile.initial_effort if agent_profile is not None else None),
         )
         if agent_profile is not None:
             async with self._escalation_lock:
-                reservation = self._milestone_escalations.get(
-                    _profile_effort_key(agent_profile)
-                )
+                reservation = self._milestone_escalations.get(_profile_effort_key(agent_profile))
                 if reservation is not None and reservation.state == "used":
                     session.current_effort = reservation.effort
                     session.escalation_attempted = True
@@ -503,6 +515,17 @@ class CodexAppServer:
             self._sessions[thread_id] = session
             self._sessions_by_local_id[session.session_id] = session
             await self._replay_early_events_locked(thread_id, session)
+        if agent_profile is not None and self.session_registered_handler is not None:
+            try:
+                self.session_registered_handler(session)
+            except Exception as exc:
+                session.policy_violation_before_start = True
+                session.stop_required = True
+                session.stop_required_reason = "execution_session_registration_failed"
+                self.last_error = "execution_session_registration_failed"
+                raise SessionPolicyError(
+                    "managed session could not be durably associated with its execution"
+                ) from exc
         if policy_error is not None:
             self.last_error = "session_policy_mismatch"
             raise SessionPolicyError(
@@ -635,9 +658,7 @@ class CodexAppServer:
                 raise TurnStartAmbiguousError("a prior turn start has an unresolved outcome")
             self._assert_session_start_policy(session)
             try:
-                await asyncio.wait_for(
-                    self._turn_slots.acquire(), timeout=self.turn_slot_timeout
-                )
+                await asyncio.wait_for(self._turn_slots.acquire(), timeout=self.turn_slot_timeout)
             except TimeoutError as exc:
                 raise SessionPolicyError(
                     "the managed turn concurrency limit is currently full"
@@ -656,7 +677,7 @@ class CodexAppServer:
                 if session.agent_profile is not None:
                     await self._refresh_session_hook_policy(session)
                 self._assert_session_start_policy(session)
-                await self._assert_inference_preconditions(effort)
+                quota_read = await self._assert_inference_preconditions(session, effort)
                 baseline = await self._read_thread(thread_id)
                 _validate_read_thread(baseline, session)
                 self._assert_session_start_policy(session)
@@ -697,6 +718,22 @@ class CodexAppServer:
                         )
                         session.escalation_attempted = True
                         session.escalation_state = "reserved"
+                    if self.turn_start_gate is None:
+                        raise SessionPolicyError(
+                            "managed turn budget gate is unavailable; inference is disabled"
+                        )
+                    if self.turn_start_dispatch_guard is None:
+                        raise SessionPolicyError(
+                            "managed turn dispatch guard is unavailable; inference is disabled"
+                        )
+                    raw_limits, quota_read_started = quota_read
+                    self.turn_start_gate(
+                        session,
+                        effort,
+                        raw_limits,
+                        client_message_id,
+                        quota_read_started,
+                    )
                     params = {
                         "threadId": thread_id,
                         "input": [{"type": "text", "text": prompt}],
@@ -713,14 +750,29 @@ class CodexAppServer:
                 request_maybe_active = True
                 try:
                     response = await self._request(
-                        "turn/start", params, timeout=self.turn_start_timeout
+                        "turn/start",
+                        params,
+                        timeout=self.turn_start_timeout,
+                        before_send=lambda: self.turn_start_dispatch_guard(
+                            session, effort, client_message_id
+                        ),
                     )
+                except JsonRpcPreSendError as exc:
+                    session.starting_turn = False
+                    self._notify_turn_start_result(
+                        session, client_message_id, None, "rejected_confirmed"
+                    )
+                    self._reject_escalation(session, escalation_key)
+                    self._release_turn_slot(session, client_message_id)
+                    request_maybe_active = False
+                    raise SessionPolicyError(
+                        "execution admission closed before turn/start was sent"
+                    ) from exc
                 except (JsonRpcTimeoutError, JsonRpcTransportError) as exc:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    await self._reconcile_ambiguous_start(
-                        session, known_ids, client_message_id
-                    )
+                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                     raise TurnStartAmbiguousError(
                         "turn/start transport ended ambiguously; outcome was reconciled "
                         "and not retried"
@@ -728,17 +780,19 @@ class CodexAppServer:
                 except asyncio.CancelledError:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
+                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
                     try:
                         await asyncio.shield(
-                            self._reconcile_ambiguous_start(
-                                session, known_ids, client_message_id
-                            )
+                            self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                         )
                     except Exception as exc:
                         self.last_error = _safe_error_message(exc)
                     raise
                 except JsonRpcError:
                     session.starting_turn = False
+                    self._notify_turn_start_result(
+                        session, client_message_id, None, "rejected_confirmed"
+                    )
                     self._reject_escalation(session, escalation_key)
                     self._release_turn_slot(session, client_message_id)
                     request_maybe_active = False
@@ -752,18 +806,14 @@ class CodexAppServer:
                 }:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    await self._reconcile_ambiguous_start(
-                        session, known_ids, client_message_id
-                    )
-                    raise TurnStartAmbiguousError(
-                        "Codex returned an invalid turn start response"
-                    )
+                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
+                    raise TurnStartAmbiguousError("Codex returned an invalid turn start response")
                 if turn_id in session.turns:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    await self._reconcile_ambiguous_start(
-                        session, known_ids, client_message_id
-                    )
+                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                     raise TurnStartAmbiguousError("Codex reused a turn identifier")
                 if is_escalation:
                     self._mark_escalation_used(session, escalation_key, effort)
@@ -782,6 +832,7 @@ class CodexAppServer:
                 session.start_uncertain = False
                 session.pending_baseline_turn_ids = None
                 session.pending_client_message_id = None
+                self._notify_turn_start_result(session, client_message_id, turn_id, status)
                 await self._replay_early_turn_events(session, turn_id)
                 if record.status in TERMINAL_TURN_STATES:
                     self._release_turn_slot(session, record.slot_token)
@@ -798,14 +849,36 @@ class CodexAppServer:
                         if session.agent_profile is not None
                         else None
                     ),
-                    "escalation_reason": (
-                        escalation_reason if is_escalation else None
-                    ),
+                    "escalation_reason": (escalation_reason if is_escalation else None),
                 }
             except BaseException:
                 if not request_maybe_active:
+                    self._reject_escalation(session, escalation_key)
                     self._release_turn_slot(session, client_message_id)
                 raise
+
+    def _notify_turn_start_result(
+        self,
+        session: ManagedSession,
+        client_message_id: str,
+        turn_id: str | None,
+        status: str,
+    ) -> None:
+        callback = self.turn_start_result_handler
+        if callback is None:
+            return
+        try:
+            callback(session, client_message_id, turn_id, status)
+        except Exception as exc:
+            session.start_uncertain = True
+            session.stop_required = True
+            session.stop_required_reason = "turn_start_persistence_failed"
+            self.last_error = "turn_start_persistence_failed"
+            if self.session_violation_handler is not None:
+                self.session_violation_handler(session, "turn_start_persistence_failed")
+            raise TurnStartAmbiguousError(
+                "turn outcome could not be persisted and requires reconciliation"
+            ) from exc
 
     def _assert_session_start_policy(self, session: ManagedSession) -> None:
         if not session.policy_confirmed or not session.delegation_disable_requested:
@@ -907,9 +980,7 @@ class CodexAppServer:
             )
         return is_escalation
 
-    def _reject_escalation(
-        self, session: ManagedSession, key: tuple[str, str, str] | None
-    ) -> None:
+    def _reject_escalation(self, session: ManagedSession, key: tuple[str, str, str] | None) -> None:
         if key is None:
             return
         reservation = self._milestone_escalations.get(key)
@@ -943,8 +1014,7 @@ class CodexAppServer:
         if reservation is not None and reservation.thread_id == session.thread_id:
             self._mark_escalation_used(session, key, reservation.effort)
 
-    @staticmethod
-    def _record_policy_violation(session: ManagedSession, reason: str) -> None:
+    def _record_policy_violation(self, session: ManagedSession, reason: str) -> None:
         active = session.starting_turn or (
             session.active_turn_id is not None
             and session.turns.get(session.active_turn_id) is not None
@@ -956,6 +1026,8 @@ class CodexAppServer:
             session.stop_required_reason = reason
         else:
             session.policy_violation_before_start = True
+        if self.session_violation_handler is not None:
+            self.session_violation_handler(session, reason)
 
     async def interrupt_turn(
         self,
@@ -1111,8 +1183,7 @@ class CodexAppServer:
                 else []
             ),
             "additional_roots_confirmed": (
-                session.policy_confirmed
-                and session.sandbox != "danger-full-access"
+                session.policy_confirmed and session.sandbox != "danger-full-access"
             ),
             "additional_roots_effective": (
                 list(session.permission_requested.additional_roots)
@@ -1136,9 +1207,7 @@ class CodexAppServer:
             "model_fallback_disable_requested": session.model_fallback_disable_requested,
             "model_fallback_disable_confirmed": False,
             "agent_profile": (
-                profile_audit(session.agent_profile)
-                if session.agent_profile is not None
-                else None
+                profile_audit(session.agent_profile) if session.agent_profile is not None else None
             ),
             "agent_profile_confirmed": False,
             "requested_effort": (
@@ -1175,6 +1244,54 @@ class CodexAppServer:
 
     async def next_event(self, *, timeout: float | None = None) -> JsonRpcNotification:
         return await self._global_events.next_event(timeout=timeout)
+
+    @property
+    def quota_event_received_monotonic(self) -> float | None:
+        return self.latest_quota_event_monotonic
+
+    def reset_global_event_stream(self) -> None:
+        """Reset global continuity only after a full quota snapshot reconciles it."""
+        self._global_events.reset_after_reconciliation()
+        if self.last_error == "global_event_stream_invalidated":
+            self.last_error = None
+
+    def managed_sessions_for_execution(self, execution_id: str) -> tuple[ManagedSession, ...]:
+        return tuple(
+            session
+            for session in self._sessions.values()
+            if session.agent_profile is not None
+            and session.agent_profile.execution_id == execution_id
+        )
+
+    def managed_execution_ids(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(
+                {
+                    session.agent_profile.execution_id
+                    for session in self._sessions.values()
+                    if session.agent_profile is not None
+                    and isinstance(session.agent_profile.execution_id, str)
+                }
+            )
+        )
+
+    def block_execution_starts(self, execution_id: str, reason: str) -> None:
+        for session in self.managed_sessions_for_execution(execution_id):
+            session.stop_required = True
+            session.stop_required_reason = reason
+
+    def resume_execution_starts(self, execution_id: str) -> None:
+        for session in self.managed_sessions_for_execution(execution_id):
+            if (
+                session.native_delegation_violation
+                or session.hooks_policy_violation
+                or session.policy_violation_before_start
+                or session.policy_violation_during_turn
+            ):
+                raise SessionPolicyError("critical session policy violation blocks resumption")
+        for session in self.managed_sessions_for_execution(execution_id):
+            session.stop_required = False
+            session.stop_required_reason = None
 
     async def stream_turn_events(
         self,
@@ -1277,9 +1394,7 @@ class CodexAppServer:
                     )
                     session.active_turn_id = turn_id if status == "inProgress" else None
                     if status in TERMINAL_TURN_STATES:
-                        self._release_turn_slot(
-                            session, session.turns[turn_id].slot_token
-                        )
+                        self._release_turn_slot(session, session.turns[turn_id].slot_token)
                     session.start_uncertain = False
                     session.pending_baseline_turn_ids = None
                     self._reconcile_session_escalation(session)
@@ -1380,39 +1495,52 @@ class CodexAppServer:
         session.pending_client_message_id = None
         self._reconcile_session_escalation(session)
 
-    async def _assert_inference_preconditions(self, effort: str) -> None:
-        account_response = await self._request("account/read", {"refreshToken": False})
+    async def _assert_inference_preconditions(
+        self, session: ManagedSession, effort: str
+    ) -> tuple[dict[str, Any], float]:
+        try:
+            account_response = await self._request("account/read", {"refreshToken": False})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._signal_preflight_failure(session, "quota_read_unavailable")
+            raise SessionPolicyError("account authorization could not be verified") from exc
         account = account_response.get("account") if isinstance(account_response, dict) else None
         if not isinstance(account, dict) or account.get("type") != "chatgpt":
+            self._signal_preflight_failure(session, "ordinary_usage_not_authorized")
             raise SessionPolicyError("inference requires the existing ChatGPT account session")
 
-        limits = await self._request("account/rateLimits/read", {})
+        quota_read_started = asyncio.get_running_loop().time()
+        try:
+            limits = await self._request("account/rateLimits/read", {})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._signal_preflight_failure(session, "quota_read_unavailable")
+            raise SessionPolicyError("quota authorization could not be verified") from exc
         if not isinstance(limits, dict) or limits.get("ordinaryUsageAllowed") is not True:
+            self._signal_preflight_failure(session, "ordinary_usage_not_authorized")
             raise SessionPolicyError("Codex ordinary usage is not currently authorized")
-        by_id = limits.get("rateLimitsByLimitId")
-        snapshot = by_id.get("codex") if isinstance(by_id, dict) else limits.get("rateLimits")
-        if not isinstance(snapshot, dict):
-            raise SessionPolicyError("Codex quota snapshot is unavailable")
-        quota_windows = [
-            window
-            for key in ("primary", "secondary")
-            if isinstance((window := snapshot.get(key)), dict)
-            and window.get("windowDurationMins") in {300, 10080}
-        ]
-        durations = {window.get("windowDurationMins") for window in quota_windows}
-        if not {300, 10080}.issubset(durations):
-            raise SessionPolicyError("five-hour and weekly Codex quota windows are required")
-        if any(
-            not isinstance(window.get("usedPercent"), int)
-            or isinstance(window.get("usedPercent"), bool)
-            or not 0 <= window["usedPercent"] < 100
-            for window in quota_windows
-        ):
+        try:
+            snapshot = normalize_rate_limits(limits, source="read")
+        except QuotaDataError as exc:
+            self._signal_preflight_failure(session, "quota_window_unavailable")
+            raise SessionPolicyError("Codex quota snapshot is incomplete or ambiguous") from exc
+        quota_windows = list(snapshot["windows"].values())
+        if any(window["used_percent"] >= 100 for window in quota_windows):
+            self._signal_preflight_failure(session, "quota_exhausted")
             raise SessionPolicyError("Codex quota windows do not show remaining ordinary capacity")
 
-        models = await self.list_models()
+        try:
+            models = await self.list_models()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._signal_preflight_failure(session, "model_unavailable")
+            raise SessionPolicyError("GPT-6 Luna availability could not be verified") from exc
         model = next((item for item in models if item.get("model") == CODEX_MODEL), None)
         if not isinstance(model, dict) or model.get("hidden", False):
+            self._signal_preflight_failure(session, "model_unavailable")
             raise SessionPolicyError("GPT-6 Luna is not available in the Codex catalog")
         efforts = {
             item.get("reasoningEffort")
@@ -1420,11 +1548,17 @@ class CodexAppServer:
             if isinstance(item, dict)
         }
         if effort not in efforts:
+            self._signal_preflight_failure(session, "policy_violation")
             raise SessionPolicyError("requested reasoning effort is not available for GPT-6 Luna")
         if not self._global_events.continuity_valid:
-            self._global_events.reset_after_reconciliation()
-            if self.last_error == "global_event_stream_invalidated":
-                self.last_error = None
+            self._signal_preflight_failure(session, "quota_event_continuity_lost")
+            raise SessionPolicyError("global account event continuity needs quota reconciliation")
+        return limits, quota_read_started
+
+    def _signal_preflight_failure(self, session: ManagedSession, reason: str) -> None:
+        handler = self.inference_preflight_failure_handler
+        if handler is not None:
+            handler(session, reason)
 
     async def _reconcile_ambiguous_start(
         self, session: ManagedSession, known_ids: set[str], client_message_id: str
@@ -1488,6 +1622,11 @@ class CodexAppServer:
                     thread_id = _event_thread_id(event)
                     if thread_id is None:
                         if event.method.startswith(GLOBAL_METHOD_PREFIXES):
+                            if event.method == "account/rateLimits/updated":
+                                self.latest_quota_event_monotonic = (
+                                    event.received_monotonic
+                                    or asyncio.get_running_loop().time()
+                                )
                             if not self._global_events.publish(event):
                                 self.last_error = "global_event_stream_invalidated"
                             continue
@@ -1710,9 +1849,7 @@ def _verify_session_policy(
         raise SessionPolicyError("Codex returned an invalid writable workspace root list")
     if sandbox == "workspace-write":
         if writable_roots != list(additional_roots):
-            raise SessionPolicyError(
-                "Codex did not confirm the exact authorized writable roots"
-            )
+            raise SessionPolicyError("Codex did not confirm the exact authorized writable roots")
     elif writable_roots:
         raise SessionPolicyError("Codex returned writable roots for a read-only session")
     if policy.get("networkAccess", False) is not network_access:
