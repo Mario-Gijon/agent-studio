@@ -946,6 +946,12 @@ async def test_profile_effort_caps_and_single_justified_escalation(tmp_path: Pat
     assert session.current_effort == "xhigh"
     assert session.escalation_state == "used"
     await _complete_turn(server, session, escalated["turn_id"])
+    with pytest.raises(SessionPolicyError, match="downgrade"):
+        await server.start_turn(
+            session.thread_id,
+            "do not revert the authorized escalation",
+            effort="high",
+        )
     continued = await server.start_turn(
         session.thread_id,
         "continue at the already authorized escalated effort",
@@ -956,13 +962,14 @@ async def test_profile_effort_caps_and_single_justified_escalation(tmp_path: Pat
     renewed = await server.create_agent_session(
         tmp_path, _agent_profile(), task_id="effort-renewed"
     )
-    with pytest.raises(SessionPolicyError, match="already used"):
-        await server.start_turn(
-            renewed.thread_id,
-            "renewed session cannot escalate again",
-            effort="xhigh",
-            escalation_reason="The per-role milestone attempt is consumed.",
-        )
+    assert renewed.current_effort == "xhigh"
+    resumed_effort = await server.start_turn(
+        renewed.thread_id,
+        "renewed session continues at the authorized effort",
+        effort="xhigh",
+    )
+    assert resumed_effort["requested_effort"] == "xhigh"
+    await _complete_turn(server, renewed, resumed_effort["turn_id"])
     next_execution = await server.create_agent_session(
         tmp_path,
         _agent_profile(execution_id="next-execution"),
@@ -1020,6 +1027,18 @@ async def test_escalation_is_reserved_atomically_across_sessions(tmp_path: Path)
     assert sum(isinstance(item, SessionPolicyError) for item in outcomes) == 1
     assert len([1 for method, _ in server.calls if method == "turn/start"]) == 1
     assert next(iter(server._milestone_escalations.values())).state == "used"
+    renewed = await server.create_agent_session(
+        workspace_b,
+        profile,
+        task_id="parallel-renewed",
+    )
+    assert renewed.current_effort == "medium"
+    continuation = await server.start_turn(
+        renewed.thread_id,
+        "continue at the effort already approved by the parallel role",
+        effort="medium",
+    )
+    assert continuation["requested_effort"] == "medium"
 
 
 @pytest.mark.asyncio
@@ -1050,7 +1069,7 @@ async def test_ambiguous_escalation_reservation_survives_local_cancellation(
     renewed = await server.create_agent_session(
         tmp_path, _agent_profile(), task_id="cancel-escalation-new-session"
     )
-    with pytest.raises(SessionPolicyError, match="already used or reserved"):
+    with pytest.raises(SessionPolicyError, match="reserved or ambiguous"):
         await server.start_turn(
             renewed.thread_id,
             "do not duplicate the ambiguous escalation",

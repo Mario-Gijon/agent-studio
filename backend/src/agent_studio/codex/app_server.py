@@ -490,6 +490,15 @@ class CodexAppServer:
                 agent_profile.initial_effort if agent_profile is not None else None
             ),
         )
+        if agent_profile is not None:
+            async with self._escalation_lock:
+                reservation = self._milestone_escalations.get(
+                    _profile_effort_key(agent_profile)
+                )
+                if reservation is not None and reservation.state == "used":
+                    session.current_effort = reservation.effort
+                    session.escalation_attempted = True
+                    session.escalation_state = "used"
         async with self._event_lock:
             self._sessions[thread_id] = session
             self._sessions_by_local_id[session.session_id] = session
@@ -613,31 +622,7 @@ class CodexAppServer:
             profile = session.agent_profile
             if effort not in profile.allowed_efforts:
                 raise SessionPolicyError("requested effort exceeds this role and milestone profile")
-            current_effort = session.current_effort or profile.initial_effort
-            if EFFORT_RANK[effort] < EFFORT_RANK[profile.initial_effort]:
-                raise SessionPolicyError("reasoning downgrade is not permitted by this profile")
-            is_escalation = EFFORT_RANK[effort] > EFFORT_RANK[current_effort]
-            if is_escalation:
-                if (
-                    not isinstance(escalation_reason, str)
-                    or len(escalation_reason) > 500
-                    or len(escalation_reason.strip()) < 12
-                ):
-                    raise SessionPolicyError(
-                        "reasoning escalation requires a concise justification"
-                    )
-                escalation_key = (
-                    profile.execution_id or "local",
-                    profile.milestone_id,
-                    profile.role.value,
-                )
-                reservation = self._milestone_escalations.get(escalation_key)
-                if session.escalation_attempted or reservation is not None:
-                    raise SessionPolicyError(
-                        "role already used or reserved its milestone reasoning escalation"
-                    )
-            elif escalation_reason is not None:
-                raise SessionPolicyError("escalation reason supplied without an escalation")
+            escalation_key = _profile_effort_key(profile)
         if approval_policy is not None and approval_policy != session.approval_policy:
             raise SessionPolicyError(
                 "turn approval policy differs from the authorized session policy"
@@ -663,6 +648,11 @@ class CodexAppServer:
             try:
                 # Revalidate after every wait. Hook state, events and available
                 # quota can change while a session waits for its turn slot.
+                if session.agent_profile is not None and escalation_key is not None:
+                    async with self._escalation_lock:
+                        is_escalation = self._validate_effort_locked(
+                            session, effort, escalation_key, escalation_reason
+                        )
                 if session.agent_profile is not None:
                     await self._refresh_session_hook_policy(session)
                 self._assert_session_start_policy(session)
@@ -695,11 +685,13 @@ class CodexAppServer:
                 # with respect to other starters on this App Server instance.
                 async with self._escalation_lock:
                     self._assert_session_start_policy(session)
+                    if session.agent_profile is not None and escalation_key is not None:
+                        is_escalation = self._validate_effort_locked(
+                            session, effort, escalation_key, escalation_reason
+                        )
+                    elif session.agent_profile is not None:
+                        raise SessionPolicyError("profile effort scope is unavailable")
                     if is_escalation and escalation_key is not None:
-                        if escalation_key in self._milestone_escalations:
-                            raise SessionPolicyError(
-                                "role already used or reserved its milestone reasoning escalation"
-                            )
                         self._milestone_escalations[escalation_key] = EscalationReservation(
                             state="reserved", thread_id=thread_id, effort=effort
                         )
@@ -853,6 +845,68 @@ class CodexAppServer:
             session.escalation_attempted = True
             session.escalation_state = "ambiguous"
 
+    def _refresh_current_effort_locked(
+        self,
+        session: ManagedSession,
+        key: tuple[str, str, str],
+    ) -> str:
+        """Synchronize a role's current effort from its shared backend reservation.
+
+        Caller must hold ``_escalation_lock`` so parallel sessions cannot observe
+        an older effort while another session is reserving or using an escalation.
+        """
+        profile = session.agent_profile
+        if profile is None:
+            raise SessionPolicyError("session has no authorized reasoning profile")
+        reservation = self._milestone_escalations.get(key)
+        if reservation is not None:
+            if reservation.state == "used":
+                if EFFORT_RANK[reservation.effort] > EFFORT_RANK[profile.max_effort]:
+                    raise SessionPolicyError("stored reasoning effort exceeds the profile maximum")
+                if (
+                    session.current_effort is None
+                    or EFFORT_RANK[reservation.effort] > EFFORT_RANK[session.current_effort]
+                ):
+                    session.current_effort = reservation.effort
+                session.escalation_attempted = True
+                session.escalation_state = "used"
+            elif reservation.state in {"reserved", "ambiguous"}:
+                session.escalation_attempted = True
+                session.escalation_state = reservation.state
+        return session.current_effort or profile.initial_effort
+
+    def _validate_effort_locked(
+        self,
+        session: ManagedSession,
+        effort: str,
+        key: tuple[str, str, str],
+        escalation_reason: str | None,
+    ) -> bool:
+        current_effort = self._refresh_current_effort_locked(session, key)
+        if EFFORT_RANK[effort] < EFFORT_RANK[current_effort]:
+            raise SessionPolicyError(
+                "reasoning downgrade below the current authorized effort is not permitted"
+            )
+        is_escalation = EFFORT_RANK[effort] > EFFORT_RANK[current_effort]
+        if is_escalation and (
+            not isinstance(escalation_reason, str)
+            or len(escalation_reason) > 500
+            or len(escalation_reason.strip()) < 12
+        ):
+            raise SessionPolicyError("reasoning escalation requires a concise justification")
+        if not is_escalation and escalation_reason is not None:
+            raise SessionPolicyError("escalation reason supplied without an escalation")
+        reservation = self._milestone_escalations.get(key)
+        if reservation is not None and reservation.state in {"reserved", "ambiguous"}:
+            raise SessionPolicyError(
+                "role effort change is reserved or ambiguous; reconcile before starting"
+            )
+        if is_escalation and (session.escalation_attempted or reservation is not None):
+            raise SessionPolicyError(
+                "role already used or reserved its milestone reasoning escalation"
+            )
+        return is_escalation
+
     def _reject_escalation(
         self, session: ManagedSession, key: tuple[str, str, str] | None
     ) -> None:
@@ -884,11 +938,7 @@ class CodexAppServer:
     def _reconcile_session_escalation(self, session: ManagedSession) -> None:
         if session.agent_profile is None:
             return
-        key = (
-            session.agent_profile.execution_id or "local",
-            session.agent_profile.milestone_id,
-            session.agent_profile.role.value,
-        )
+        key = _profile_effort_key(session.agent_profile)
         reservation = self._milestone_escalations.get(key)
         if reservation is not None and reservation.thread_id == session.thread_id:
             self._mark_escalation_used(session, key, reservation.effort)
@@ -1730,6 +1780,14 @@ def _thread_state(response: dict[str, Any]) -> str | None:
     status = thread.get("status") if isinstance(thread, dict) else None
     state = status.get("type") if isinstance(status, dict) else None
     return state if isinstance(state, str) else None
+
+
+def _profile_effort_key(profile: AgentProfile) -> tuple[str, str, str]:
+    return (
+        profile.execution_id or "local",
+        profile.milestone_id,
+        profile.role.value,
+    )
 
 
 def _absolute_directory(value: str | Path) -> Path:
