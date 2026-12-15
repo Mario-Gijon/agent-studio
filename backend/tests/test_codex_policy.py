@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,9 @@ class RecordingAppServer(CodexAppServer):
         self.threads: dict[str, dict[str, Any]] = {}
         self.invalid_policy = False
         self.ambiguous_start = False
+        self.block_start_response = False
+        self.start_request_received = asyncio.Event()
+        self.release_start_response = asyncio.Event()
         self.interrupt_emits_terminal = True
         self.preflight: dict[str, Any] = {
             "account": {"account": {"type": "chatgpt"}},
@@ -135,6 +139,9 @@ class RecordingAppServer(CodexAppServer):
             turn = {"id": turn_id, "status": "inProgress"}
             thread["turns"].append(turn)
             thread["status"] = {"type": "active", "activeFlags": []}
+            if self.block_start_response:
+                self.start_request_received.set()
+                await self.release_start_response.wait()
             if self.ambiguous_start:
                 self.ambiguous_start = False
                 await self._route_session_event(
@@ -164,6 +171,20 @@ class RecordingAppServer(CodexAppServer):
 
 def _session_config(server: RecordingAppServer, index: int = 0) -> dict[str, Any]:
     return server.calls[index][1]
+
+
+async def _complete_turn(server: RecordingAppServer, session: Any, turn_id: str) -> None:
+    thread = server.threads[session.thread_id]
+    turn = next(item for item in thread["turns"] if item["id"] == turn_id)
+    turn["status"] = "completed"
+    thread["status"] = {"type": "idle", "activeFlags": []}
+    await server._route_session_event(
+        session,
+        JsonRpcNotification(
+            "turn/completed",
+            {"threadId": session.thread_id, "turn": dict(turn)},
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -320,7 +341,7 @@ async def test_ambiguous_start_is_not_retried_and_preserves_turn_reference(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_global_turn_concurrency_is_bounded_and_released_by_terminal_event(
+async def test_history_and_late_terminal_events_cannot_release_another_active_turn(
     tmp_path: Path,
 ) -> None:
     workspace_a = tmp_path / "a"
@@ -328,31 +349,51 @@ async def test_global_turn_concurrency_is_bounded_and_released_by_terminal_event
     workspace_a.mkdir()
     workspace_b.mkdir()
     server = RecordingAppServer(max_concurrent_turns=1, turn_slot_timeout=0.01)
-    a = await server.create_session(workspace_a)
+    a = await server.create_session(workspace_a, ephemeral=False)
     b = await server.create_session(workspace_b)
 
-    turn_a = await server.start_turn(a.thread_id, "first", effort="low")
+    first = await server.start_turn(a.thread_id, "first", effort="low")
+    await _complete_turn(server, a, first["turn_id"])
+    second = await server.start_turn(a.thread_id, "second", effort="low")
+    second_token = a.turns[second["turn_id"]].slot_token
+    assert second_token is not None and a.turn_slot_token == second_token
+
+    status = await server.session_status(a.thread_id)
+    assert status["active_turn_id"] == second["turn_id"]
+    assert a.turn_slot_token == second_token
+    old_interrupt = await server.interrupt_turn(a.thread_id, first["turn_id"])
+    assert old_interrupt["confirmed"] is False
+    assert a.turn_slot_token == second_token
     with pytest.raises(SessionPolicyError, match="concurrency limit"):
-        await server.start_turn(b.thread_id, "second", effort="low")
+        await server.start_turn(b.thread_id, "blocked by active second", effort="low")
+
+    await server.reconcile_session(a.thread_id)
+    assert a.turn_slot_token == second_token
+    with pytest.raises(SessionPolicyError, match="concurrency limit"):
+        await server.start_turn(b.thread_id, "still blocked", effort="low")
+
+    # A stale duplicate terminal event for turn one must not release turn two's slot.
+    first_event = JsonRpcNotification(
+        "turn/completed",
+        {
+            "threadId": a.thread_id,
+            "turn": {"id": first["turn_id"], "status": "completed"},
+        },
+    )
+    await server._route_session_event(a, first_event)
+    await server._route_session_event(a, first_event)
+    assert a.turn_slot_token == second_token
+    with pytest.raises(SessionPolicyError, match="concurrency limit"):
+        await server.start_turn(b.thread_id, "still blocked after stale events", effort="low")
+
     assert [
         params["threadId"]
         for method, params in server.calls
         if method == "turn/start"
-    ] == [a.thread_id]
+    ] == [a.thread_id, a.thread_id]
 
-    thread = server.threads[a.thread_id]
-    thread["turns"][0]["status"] = "completed"
-    thread["status"] = {"type": "idle", "activeFlags": []}
-    await server._route_session_event(
-        a,
-        JsonRpcNotification(
-            "turn/completed",
-            {
-                "threadId": a.thread_id,
-                "turn": {"id": turn_a["turn_id"], "status": "completed"},
-            },
-        ),
-    )
+    await _complete_turn(server, a, second["turn_id"])
+    assert a.turn_slot_token is None
 
     turn_b = await server.start_turn(b.thread_id, "second", effort="low")
     assert turn_b["status"] == "inProgress"
@@ -360,7 +401,37 @@ async def test_global_turn_concurrency_is_bounded_and_released_by_terminal_event
         params["threadId"]
         for method, params in server.calls
         if method == "turn/start"
-    ] == [a.thread_id, b.thread_id]
+    ] == [a.thread_id, a.thread_id, b.thread_id]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_local_turn_start_reconciles_and_keeps_its_slot(
+    tmp_path: Path,
+) -> None:
+    workspace_a = tmp_path / "a"
+    workspace_b = tmp_path / "b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    server = RecordingAppServer(max_concurrent_turns=1, turn_slot_timeout=0.01)
+    a = await server.create_session(workspace_a, ephemeral=False)
+    b = await server.create_session(workspace_b)
+    server.block_start_response = True
+
+    start = asyncio.create_task(server.start_turn(a.thread_id, "cancel locally", effort="low"))
+    await server.start_request_received.wait()
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    assert a.start_uncertain is False
+    assert a.active_turn_id == "turn-1"
+    assert a.turn_slot_token == a.turns["turn-1"].slot_token
+    with pytest.raises(SessionPolicyError, match="concurrency limit"):
+        await server.start_turn(b.thread_id, "blocked while reconciled turn runs", effort="low")
+
+    await _complete_turn(server, a, "turn-1")
+    server.block_start_response = False
+    await server.start_turn(b.thread_id, "allowed after terminal event", effort="low")
 
 
 @pytest.mark.asyncio

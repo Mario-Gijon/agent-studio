@@ -2,6 +2,10 @@
 
 **Resultado: completado para revisión externa, con autonomía bloqueada.** Se cerraron las carencias del runtime y se comprobó el control directo de dos sesiones independientes. No se desarrolló orquestación ni se avanzó a AS.02.
 
+### Corrección posterior a la revisión
+
+Antes de comenzar AS.02 se corrigió la asignación del límite de concurrencia: cada plaza queda asociada al token de una solicitud de turno, y se transfiere al turno exacto al registrar su ID. La consulta/reconciliación de historial, un evento terminal antiguo/duplicado o una interrupción de un turno histórico no puede liberar la plaza de un turno posterior. La cancelación local durante `turn/start` mantiene el token y fuerza reconciliación; no libera trabajo potencialmente activo. Hay regresiones focalizadas en `test_codex_policy.py`.
+
 ## Base y estrategia
 
 - Rama: `feat/agent-studio-mvp`; SHA revisado: `7836e4c451c911e179f95f3c72ab4419b3fdf12b`.
@@ -45,7 +49,7 @@ Dos turnos nuevos fueron iniciados. Las cuatro comprobaciones previas que fallar
 
 ## Pruebas y entorno
 
-- `./scripts/check.sh`: 35 pruebas backend, Ruff, TypeScript typecheck, oxlint y build Vite correctos; `git diff --check` correcto.
+- `./scripts/check.sh`: 36 pruebas backend tras la corrección posterior, Ruff, TypeScript typecheck, oxlint y build Vite correctos; `git diff --check` correcto.
 - Regresiones cubren handshake, respuestas concurrentes/intercaladas, colas llenas, EOF con proceso vivo, errores de protocolo inválidos, dispatcher fallido, solicitudes entrantes anidadas/desconocidas/lentas, cierre de tareas, ownership, política, aislamiento, reconciliación, timeout ambiguo, cancelación con y sin confirmación, tope de concurrencia y sanitización.
 - Backend y frontend arrancaron mediante `scripts/dev.sh`. `/health`, estado, catálogo y cuotas devolvieron HTTP correcto y datos reales sanitizados; se cerraron los procesos iniciados. El puerto `5173` pertenecía a otro proceso preexistente y se dejó intacto; Vite usó `5174`.
 - Node 22 no estaba disponible en las instalaciones aisladas de mise (`20.20.2`, `25.9.0`, `26.x`); no se instaló. Se validó con Node `26.15.0` / npm `11.21.3`. Frontend sin cambios; no se repitió revisión visual.
@@ -69,7 +73,7 @@ Dos turnos nuevos fueron iniciados. Las cuatro comprobaciones previas que fallar
 | AS01.1-AC03 | **Cumplido** | Ownership local, thread/turn exactos, política validada y foreign IDs rechazados; inicio bloqueado si no pasa preflight. |
 | AS01.1-AC04 | **Cumplido** | Dos sesiones reales independientes, archivos y eventos atribuidos, una cancelación confirmada y la otra sesión intacta. |
 | AS01.1-AC05 | **Cumplido con límite** | Estrategia supervisada y desactivación solicitada/confirmación de CLI documentadas; configuración runtime no se devuelve y comportamiento de delegación no se probó. No se habilita autonomía. |
-| AS01.1-AC06 | **Cumplido** | 35 pruebas, Ruff, typecheck, lint, build y diagnóstico real correctos. |
+| AS01.1-AC06 | **Cumplido** | 36 pruebas tras la corrección posterior, Ruff, typecheck, lint, build y diagnóstico real correctos. |
 | AS01.1-AC07 | **Cumplido** | Principios de continuidad y responsabilidades AS.03/.04/.05/.07/.08 registrados sin implementar persistencia ni orquestación. |
 
 ## Recomendación

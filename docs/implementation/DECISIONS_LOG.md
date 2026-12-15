@@ -67,3 +67,9 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - El estado de ejecución debe ser independiente del contexto del modelo; fallos de contexto son incidentes recuperables cuando sea posible. Aprovechar compactación nativa compatible, reanudar con continuidad si es seguro y crear otra sesión con contexto relevante si no lo es. La desaparición de una sesión no completa un hito.
 - El backend debe registrar hechos objetivos de eventos, estados, respuestas de herramientas, Git y scripts. Los agentes registran solo decisiones, problemas, soluciones y contexto técnico no derivable. Evitar informes duplicados y llamadas de inferencia para status/documentación determinista.
 - Relación: AS.03 implementa roles y handoffs; AS.04 presupuesto, persistencia y recuperación de interrupciones; AS.05 supervisor; AS.07 UI/streaming; AS.08 continuidad, compactación y recuperación. El esquema local 0.175.0 expone `thread/tokenUsage/updated` y items `context_compaction`; AS.01.1 solo registra esta capacidad futura.
+
+## AS01.1-D11 — Plaza de concurrencia ligada a una operación
+
+- Cada plaza del semáforo pertenece a un token único de `turn/start`, transferido al registro del turno cuando se conoce su `turnId`. Solo ese token puede liberar la plaza; historiales, eventos terminales antiguos/duplicados y consultas sobre otros turnos no liberan plazas posteriores.
+- La cancelación local durante `turn/start` se trata como resultado ambiguo: conserva el token, reconcilia el estado con el contrato Codex y bloquea nuevos turnos si no puede identificar el resultado. Una cancelación no libera la plaza por sí sola.
+- La regresión simulada cubre historial/reconciliación con un turno histórico completado mientras otro sigue activo, evento terminal antiguo duplicado, interrupción del turno histórico y cancelación de coroutine durante inicio.

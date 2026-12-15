@@ -65,6 +65,7 @@ class ManagedTurn:
     requested_effort: str
     status: str = "inProgress"
     terminal_event_seen: bool = False
+    slot_token: str | None = None
 
 
 @dataclass
@@ -93,7 +94,7 @@ class ManagedSession:
     awaiting_first_subscriber: bool = True
     pending_baseline_turn_ids: set[str] | None = None
     pending_client_message_id: str | None = None
-    turn_slot_held: bool = False
+    turn_slot_token: str | None = None
 
 
 class CodexEventSubscription:
@@ -265,7 +266,7 @@ class CodexAppServer:
             for subscription in tuple(session.subscribers):
                 subscription.invalidate("owned App Server closed")
             session.subscribers.clear()
-            self._release_turn_slot(session)
+            self._release_turn_slot(session, session.turn_slot_token)
         self._sessions.clear()
         self._sessions_by_local_id.clear()
         self._global_events.close("owned App Server closed")
@@ -467,6 +468,7 @@ class CodexAppServer:
                 raise TurnStartAmbiguousError(
                     "thread has unowned active work; reconcile before starting"
                 )
+            client_message_id = str(uuid.uuid4())
             try:
                 await asyncio.wait_for(
                     self._turn_slots.acquire(), timeout=self.turn_slot_timeout
@@ -475,8 +477,7 @@ class CodexAppServer:
                 raise SessionPolicyError(
                     "the managed turn concurrency limit is currently full"
                 ) from exc
-            session.turn_slot_held = True
-            client_message_id = str(uuid.uuid4())
+            session.turn_slot_token = client_message_id
             params = {
                 "threadId": thread_id,
                 "input": [{"type": "text", "text": prompt}],
@@ -492,40 +493,51 @@ class CodexAppServer:
                     "turn/start", params, timeout=self.turn_start_timeout
                 )
             except (JsonRpcTimeoutError, JsonRpcTransportError) as exc:
-                session.starting_turn = False
-                session.start_uncertain = True
-                session.pending_baseline_turn_ids = known_ids
+                self._mark_ambiguous_start(session, known_ids, client_message_id)
                 await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                 raise TurnStartAmbiguousError(
                     "turn/start transport ended ambiguously; outcome was reconciled and not retried"
                 ) from exc
+            except asyncio.CancelledError:
+                self._mark_ambiguous_start(session, known_ids, client_message_id)
+                try:
+                    await self._reconcile_ambiguous_start(
+                        session, known_ids, client_message_id
+                    )
+                except Exception as exc:
+                    self.last_error = _safe_error_message(exc)
+                raise
             except JsonRpcError:
                 session.starting_turn = False
-                self._release_turn_slot(session)
+                self._release_turn_slot(session, client_message_id)
                 raise
             turn = response.get("turn") if isinstance(response, dict) else None
             turn_id = turn.get("id") if isinstance(turn, dict) else None
             status = turn.get("status") if isinstance(turn, dict) else None
             if not isinstance(turn_id, str) or status not in {"inProgress", *TERMINAL_TURN_STATES}:
-                session.starting_turn = False
-                session.start_uncertain = True
+                self._mark_ambiguous_start(session, known_ids, client_message_id)
+                await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                 raise TurnStartAmbiguousError("Codex returned an invalid turn start response")
             if turn_id in session.turns:
-                session.starting_turn = False
-                session.start_uncertain = True
+                self._mark_ambiguous_start(session, known_ids, client_message_id)
+                await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                 raise TurnStartAmbiguousError("Codex reused a turn identifier")
             record = ManagedTurn(
                 turn_id=turn_id,
                 client_user_message_id=client_message_id,
                 requested_effort=effort,
                 status=status,
+                slot_token=client_message_id,
             )
             session.turns[turn_id] = record
             session.active_turn_id = turn_id if status == "inProgress" else None
-            await self._replay_early_turn_events(session, turn_id)
             session.starting_turn = False
+            session.start_uncertain = False
+            session.pending_baseline_turn_ids = None
+            session.pending_client_message_id = None
+            await self._replay_early_turn_events(session, turn_id)
             if record.status in TERMINAL_TURN_STATES:
-                self._release_turn_slot(session)
+                self._release_turn_slot(session, record.slot_token)
             return {
                 "thread_id": thread_id,
                 "turn_id": turn_id,
@@ -552,6 +564,8 @@ class CodexAppServer:
         if turn.status in TERMINAL_TURN_STATES:
             read = await self._read_thread(thread_id)
             observed = _turn_status(read, turn_id)
+            if observed in TERMINAL_TURN_STATES:
+                self._release_turn_slot(session, turn.slot_token)
             return _cancel_result(
                 turn,
                 observed,
@@ -582,7 +596,7 @@ class CodexAppServer:
             pass
         if read_status in TERMINAL_TURN_STATES:
             turn.status = read_status
-            self._release_turn_slot(session)
+            self._release_turn_slot(session, turn.slot_token)
             if session.active_turn_id == turn_id:
                 session.active_turn_id = None
         target_not_active = read_status in TERMINAL_TURN_STATES or (
@@ -592,6 +606,7 @@ class CodexAppServer:
             session.active_turn_id = None
             if turn.status == "inProgress" and not turn.terminal_event_seen:
                 turn.status = "terminalUnknown"
+            self._release_turn_slot(session, turn.slot_token)
         if not (turn.terminal_event_seen and target_not_active):
             session.event_continuity_valid = False
             for subscription in tuple(session.subscribers):
@@ -631,7 +646,7 @@ class CodexAppServer:
             record = session.turns.get(item["id"])
             if record and isinstance(status, str) and status in TERMINAL_TURN_STATES:
                 record.status = status
-                self._release_turn_slot(session)
+                self._release_turn_slot(session, record.slot_token)
                 if session.active_turn_id == item["id"]:
                     session.active_turn_id = None
             elif status == "inProgress" and record is None:
@@ -650,7 +665,7 @@ class CodexAppServer:
                     active.status = "terminalUnknown"
                     session.active_turn_id = None
                     session.event_continuity_valid = False
-                    self._release_turn_slot(session)
+                    self._release_turn_slot(session, active.slot_token)
         return {
             "session_id": session.session_id,
             "thread_id": thread_id,
@@ -751,7 +766,7 @@ class CodexAppServer:
             record = session.turns.get(turn_id)
             if record is not None and status in TERMINAL_TURN_STATES:
                 record.status = status
-                self._release_turn_slot(session)
+                self._release_turn_slot(session, record.slot_token)
                 if session.active_turn_id == turn_id:
                     session.active_turn_id = None
             elif status == "inProgress" and record is None:
@@ -765,7 +780,7 @@ class CodexAppServer:
                 if active is not None and active.status == "inProgress":
                     active.status = "terminalUnknown"
                     session.active_turn_id = None
-                    self._release_turn_slot(session)
+                    self._release_turn_slot(session, active.slot_token)
             elif state == "active" and session.active_turn_id is None:
                 session.start_uncertain = True
         if (
@@ -783,10 +798,18 @@ class CodexAppServer:
                 item = new_turns[0]
                 turn_id, status = item.get("id"), item.get("status")
                 if isinstance(turn_id, str) and isinstance(status, str):
-                    session.turns[turn_id] = ManagedTurn(turn_id, "reconciled", "unknown", status)
+                    session.turns[turn_id] = ManagedTurn(
+                        turn_id,
+                        session.pending_client_message_id or "reconciled",
+                        "unknown",
+                        status,
+                        slot_token=session.turn_slot_token,
+                    )
                     session.active_turn_id = turn_id if status == "inProgress" else None
                     if status in TERMINAL_TURN_STATES:
-                        self._release_turn_slot(session)
+                        self._release_turn_slot(
+                            session, session.turns[turn_id].slot_token
+                        )
                     session.start_uncertain = False
                     session.pending_baseline_turn_ids = None
         session.event_continuity_valid = True
@@ -823,17 +846,20 @@ class CodexAppServer:
         if len(candidates) != 1:
             return
         turn_id, (status, terminal_event_seen) = next(iter(candidates.items()))
-        client_message_id = session.pending_client_message_id or "reconciled"
+        client_message_id = (
+            session.pending_client_message_id or session.turn_slot_token or "reconciled"
+        )
         session.turns[turn_id] = ManagedTurn(
             turn_id,
             client_message_id,
             "unknown",
             status,
             terminal_event_seen=terminal_event_seen,
+            slot_token=session.turn_slot_token,
         )
         session.active_turn_id = turn_id if status == "inProgress" else None
         if terminal_event_seen:
-            self._release_turn_slot(session)
+            self._release_turn_slot(session, session.turns[turn_id].slot_token)
         session.start_uncertain = False
         session.pending_baseline_turn_ids = None
         session.pending_client_message_id = None
@@ -910,10 +936,11 @@ class CodexAppServer:
                     "unknown",
                     status,
                     terminal_event_seen=False,
+                    slot_token=client_message_id,
                 )
                 session.active_turn_id = turn_id if status == "inProgress" else None
                 if status in TERMINAL_TURN_STATES:
-                    self._release_turn_slot(session)
+                    self._release_turn_slot(session, client_message_id)
                 session.start_uncertain = False
                 session.pending_baseline_turn_ids = None
                 # The start outcome is reconciled, but no second turn may begin until
@@ -922,6 +949,17 @@ class CodexAppServer:
             session.start_uncertain = True
         if session.ephemeral:
             self._resolve_ambiguous_start_from_events(session)
+
+    @staticmethod
+    def _mark_ambiguous_start(
+        session: ManagedSession,
+        known_ids: set[str],
+        client_message_id: str,
+    ) -> None:
+        session.starting_turn = False
+        session.start_uncertain = True
+        session.pending_baseline_turn_ids = known_ids
+        session.pending_client_message_id = client_message_id
 
     async def _dispatch_events(self) -> None:
         rpc = self._rpc
@@ -996,7 +1034,7 @@ class CodexAppServer:
                 record.status = status
                 record.terminal_event_seen = status in TERMINAL_TURN_STATES
                 if record.terminal_event_seen:
-                    self._release_turn_slot(session)
+                    self._release_turn_slot(session, record.slot_token)
                 if record.terminal_event_seen and session.active_turn_id == turn_id:
                     session.active_turn_id = None
                 async with session.state_condition:
@@ -1027,7 +1065,7 @@ class CodexAppServer:
                     record.status = status
                     record.terminal_event_seen = status in TERMINAL_TURN_STATES
                     if record.terminal_event_seen:
-                        self._release_turn_slot(session)
+                        self._release_turn_slot(session, record.slot_token)
                     if session.active_turn_id == turn_id and record.terminal_event_seen:
                         session.active_turn_id = None
                     async with session.state_condition:
@@ -1036,10 +1074,12 @@ class CodexAppServer:
                 retained.append(event)
         session.pending_turn_events = retained
 
-    def _release_turn_slot(self, session: ManagedSession) -> None:
-        if session.turn_slot_held:
-            session.turn_slot_held = False
-            self._turn_slots.release()
+    def _release_turn_slot(self, session: ManagedSession, slot_token: str | None) -> bool:
+        if slot_token is None or session.turn_slot_token != slot_token:
+            return False
+        session.turn_slot_token = None
+        self._turn_slots.release()
+        return True
 
     async def _replay_early_events_locked(self, thread_id: str, session: ManagedSession) -> None:
         retained: deque[JsonRpcNotification] = deque()
