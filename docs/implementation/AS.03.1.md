@@ -32,7 +32,7 @@ El esquema local también expone `process/spawn`, que permite al **cliente App S
 
 Una conexión temporal al App Server 0.175.0 hizo únicamente lecturas de cuenta, cuotas y catálogo, consulta de hooks y operaciones `thread/start` / `thread/read`. Se crearon tres sesiones efímeras en directorios temporales y se cerró el proceso propio al finalizar.
 
-- La autenticación existente era ChatGPT; Luna estaba visible; `ordinaryUsageAllowed` era verdadero y estaban presentes ambas ventanas de cuota. No se publican porcentajes, plan personal, IDs ni respuestas privadas.
+- Antes de crear las sesiones se hicieron las lecturas sanitizadas de cuenta/cuota y catálogo. Se descartaron sus payloads; la documentación pública no registra estado de autenticación, plan personal ni capacidad/valores de cuota. El catálogo confirmó Luna.
 - Las tres sesiones tuvieron identidades distintas, modelo solicitado/confirmado `gpt-6-luna`, tier estándar solicitado/confirmado, workspace, `approvalPolicy=never` y sandbox confirmados. Orchestrator fue `read-only`; Implementer y Validator, `workspace-write`. El workspace/raíces runtime coincidieron exactamente; la configuración efectiva predeterminada no tenía red ni raíces adicionales.
 - `hooks/list` fue compatible y devolvió cero hooks, warnings y errores para cada workspace. El protocolo no devolvió versión del App Server.
 - Codex no confirmó instrucciones, esfuerzo efectivo, ni la configuración de delegación nativa del hilo. Las sesiones no incluyeron `turn/start`; por tanto no se observó comportamiento del modelo. Turnos reales nuevos: **0**.
