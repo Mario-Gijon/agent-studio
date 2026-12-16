@@ -44,7 +44,7 @@ El contrato no confirma esfuerzo efectivo ni que el flag de delegación se apliq
 
 ## Presupuesto condicional propuesto
 
-La lectura no inferencial más reciente fue a las 21:50 UTC del 2026-12-16, fresca al consultarse y con `ordinary_usage_allowed` verdadero. El balance de cinco horas no cumplía la reserva propuesta; la ventana semanal sí la cumplía en esa observación. Los porcentajes no se guardan en Git. La lectura siguiente debe hacerse después del reset de cinco horas y justo antes de cualquier autorización.
+La lectura no inferencial más reciente fue a las 22:04 UTC del 2026-12-16, fresca al consultarse y con `ordinary_usage_allowed` verdadero. El balance de cinco horas no cumplía la reserva propuesta; la ventana semanal sí la cumplía en esa observación. Los porcentajes no se guardan en Git. La lectura siguiente debe hacerse después del reset de cinco horas y justo antes de cualquier autorización.
 
 | Ventana | Modo | Máximo observado autorizado | Margen | Umbral efectivo propuesto | Reserva mínima restante | Condición inicial |
 |---|---|---:|---:|---:|---:|---|

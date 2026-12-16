@@ -52,7 +52,7 @@ La configuración propuesta está en [AS.08-TEST-PLAN.md](AS.08-TEST-PLAN.md). E
 
 ## Cuota observada y propuesta
 
-Se consultaron únicamente metadatos de lectura, sin iniciar inferencia. La observación de 2026-12-16 21:50 UTC era fresca al consultarse y permitía uso ordinario; el balance de cinco horas no tenía margen para la reserva propuesta. Los valores del estado de cuenta no se guardan en este documento ni en el repositorio. La ventana corta debe volver a consultarse después de su reset y justo antes de cualquier autorización humana.
+Se consultaron únicamente metadatos de lectura, sin iniciar inferencia. La última observación fue de 2026-12-16 22:04 UTC, fresca al consultarse y con uso ordinario permitido; el balance de cinco horas no tenía margen para la reserva propuesta. Los valores del estado de cuenta no se guardan en este documento ni en el repositorio. La ventana corta debe volver a consultarse después de su reset y justo antes de cualquier autorización humana.
 
 La propuesta condicional por ventana es: modo `additional`, máximo autorizado observado de **8 puntos porcentuales**, margen preventivo **3 pp**, umbral de parada observado **+5 pp** y reserva mínima restante de **15 pp** (cinco horas) y **70 pp** (semanal). La política actual requiere que el balance inicial exceda reserva más margen; para esos valores, el balance inicial debe ser superior a 18% en cinco horas y 73% semanal. La lectura reciente no satisfacía el requisito de cinco horas. Los porcentajes de cuota de la cuenta no se incluyen en documentación versionada. No proponer `all`, renovación automática ni créditos adicionales de pago.
 
