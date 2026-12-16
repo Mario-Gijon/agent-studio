@@ -2223,6 +2223,16 @@ class ExecutionService:
             for milestone_id in state["milestone_order"]:
                 current = self.get(execution_id)
                 if milestone_id in current["completed_milestones"]:
+                    if (
+                        current["authorization"]["policy"]["allow_publish"]
+                        and not _milestone_publication_verified(current, milestone_id)
+                    ):
+                        # A restart may occur after the validated checkpoint was
+                        # persisted but before _publish recorded its intent. Keep
+                        # the hito completed, but finish its separately authorized
+                        # publication before moving on. _publish rechecks current
+                        # authorization, quota, worktree identity, and remote state.
+                        await self._publish(execution_id, milestone_id)
                     continue
                 milestone = current["milestones"][milestone_id]
                 if any(
@@ -4510,6 +4520,16 @@ def _mark_publication_verified(
         "milestone_id": milestone_id,
         "history": history,
     }
+
+
+def _milestone_publication_verified(state: dict[str, Any], milestone_id: str) -> bool:
+    validated_sha = state["milestones"].get(milestone_id, {}).get("validated_sha")
+    return any(
+        item.get("milestone_id") == milestone_id
+        and item.get("state") == "VERIFIED"
+        and item.get("remote_sha") == validated_sha
+        for item in state.get("publication", {}).get("history", [])
+    )
 
 
 def _complete_milestone(

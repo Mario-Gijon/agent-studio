@@ -1363,6 +1363,64 @@ async def test_push_intent_without_remote_effect_stays_blocked_and_is_not_retrie
     assert remote_after == remote_before
 
 
+@pytest.mark.parametrize("crash_milestone", ["SIM.02", "SIM.03"])
+@pytest.mark.asyncio
+async def test_restart_after_checkpoint_publishes_completed_milestone_before_advancing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_milestone: str,
+) -> None:
+    service, _quota, prepared, ids = _harness(tmp_path)
+    original_run_milestone = service._run_milestone
+    crash_after_index = ids.index(crash_milestone)
+
+    async def crash_after_checkpoint(execution_id, milestone_id, executor):
+        await original_run_milestone(execution_id, milestone_id, executor)
+        if milestone_id == crash_milestone:
+            service.store.update(
+                execution_id,
+                "test.process_restarted_after_checkpoint",
+                {"milestone_id": milestone_id},
+                lambda current: current.update(
+                    {
+                        "state": "RECOVERY_REQUIRED",
+                        "stop_reason": "process_restart_requires_reconciliation",
+                    }
+                ),
+            )
+            raise RuntimeError("simulated process loss before publication intent")
+
+    monkeypatch.setattr(service, "_run_milestone", crash_after_checkpoint)
+    with pytest.raises(RuntimeError, match="simulated process loss"):
+        await service.simulate("run.sim01", _approved_script(ids))
+    monkeypatch.setattr(service, "_run_milestone", original_run_milestone)
+
+    interrupted = service.get("run.sim01")
+    assert interrupted["state"] == "RECOVERY_REQUIRED"
+    assert interrupted["completed_milestones"] == ids[: crash_after_index + 1]
+    assert [
+        item["milestone_id"] for item in interrupted["publication"]["history"]
+    ] == ids[:crash_after_index]
+    assert len(interrupted["checkpoints"]) == crash_after_index + 1
+
+    reconciled = await service.reconcile("run.sim01")
+    assert reconciled["state"] == "PAUSED"
+    await service.resume("run.sim01")
+    completed = await service.simulate("run.sim01", _approved_script(ids))
+
+    assert completed["state"] == "COMPLETED"
+    assert completed["completed_milestones"] == ids
+    assert [item["milestone_id"] for item in completed["checkpoints"]] == ids
+    assert [item["milestone_id"] for item in completed["publication"]["history"]] == ids
+    assert all(item["state"] == "VERIFIED" for item in completed["publication"]["history"])
+    operations = service.preparations.operations.read()
+    assert len([item for item in operations["events"] if item["action"] == "push"]) == len(ids)
+    remote = service.git.remote_state(
+        Path(prepared["worktree_path"]), "origin", prepared["proposal"]["target_branch"]
+    )
+    assert remote == completed["last_validated_sha"]
+
+
 def test_execution_state_rejects_illegal_transition() -> None:
     from agent_studio.executions import _transition_execution
 
