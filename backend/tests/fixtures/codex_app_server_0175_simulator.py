@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 threads = {}
@@ -342,6 +343,9 @@ while True:
             )
             continue
         try:
+            delay = float(os.environ.get("AGENT_STUDIO_TEST_DELAY_SECONDS", "0"))
+            if 0 < delay <= 2:
+                time.sleep(delay)
             context_failure = (
                 os.environ.get("AGENT_STUDIO_TEST_CONTEXT_RECOVERY") == "1"
                 and payload.get("role") == "implementer"

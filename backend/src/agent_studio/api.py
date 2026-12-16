@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from agent_studio.agents.configuration import available_skill_ids
 from agent_studio.codex.app_server import CodexAppServer, CodexUnavailableError
 from agent_studio.codex.service import CodexDiagnostics
 from agent_studio.executions import (
@@ -30,6 +41,7 @@ from agent_studio.local_security import (
     LocalApiToken,
     LocalAuthorizationError,
     agent_data_dir,
+    config_home,
     origin_is_allowed,
 )
 from agent_studio.plans.importer import (
@@ -232,7 +244,12 @@ def create_app(
         CORSMiddleware,
         allow_origins=sorted(ALLOWED_UI_ORIGINS),
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Accept", "Content-Type", "X-Agent-Studio-Token"],
+        allow_headers=[
+            "Accept",
+            "Content-Type",
+            "X-Agent-Studio-Token",
+            "X-Plan-Source-Name",
+        ],
         allow_credentials=False,
     )
 
@@ -381,14 +398,182 @@ def create_app(
         except ExecutionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.get("/api/v1/executions/{execution_id}/events")
-    def get_execution_events(execution_id: str, request: Request) -> dict[str, Any]:
+    @app.get("/api/v1/executions")
+    def list_executions(
+        request: Request,
+        project_id: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
         try:
-            return {"events": request.app.state.executions.events(execution_id)}
+            executions = request.app.state.executions.list()
+        except (ExecutionError, StorageError) as exc:
+            raise HTTPException(
+                status_code=409, detail="Execution history requires reconciliation"
+            ) from exc
+        if project_id is not None:
+            executions = [item for item in executions if item["project_id"] == project_id]
+        if state is not None:
+            executions = [item for item in executions if item["state"] == state]
+        return {"executions": executions}
+
+    @app.get("/api/v1/executions/{execution_id}/events")
+    def get_execution_events(
+        execution_id: str,
+        request: Request,
+        after_sequence: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            state, sequence, events = request.app.state.executions.store.read_events_snapshot(
+                execution_id, after_sequence
+            )
+            return {
+                "events": events,
+                "last_sequence": sequence,
+                "reconcile_required": after_sequence > sequence,
+                "state": state if after_sequence > sequence else None,
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Execution was not found") from exc
-        except ExecutionError as exc:
+        except (ExecutionError, StorageError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.websocket("/api/v1/executions/{execution_id}/stream")
+    async def stream_execution(websocket: WebSocket, execution_id: str) -> None:
+        offered = websocket.scope.get("subprotocols", [])
+        token = next(
+            (
+                item.removeprefix("agent-studio-token.")
+                for item in offered
+                if item.startswith("agent-studio-token.")
+            ),
+            None,
+        )
+        origin = websocket.headers.get("origin")
+        fetch_site = websocket.headers.get("sec-fetch-site")
+        local_token = getattr(websocket.app.state, "local_token", None)
+        if (
+            not origin_is_allowed(origin, fetch_site)
+            or not isinstance(local_token, LocalApiToken)
+            or not local_token.verify(token)
+            or "agent-studio.v1" not in offered
+        ):
+            await websocket.close(code=1008, reason="Local UI authorization is required")
+            return
+        try:
+            after_sequence = int(websocket.query_params.get("after_sequence", "0"))
+        except ValueError:
+            await websocket.close(code=1008, reason="Event cursor is invalid")
+            return
+        if after_sequence < 0:
+            await websocket.close(code=1008, reason="Event cursor is invalid")
+            return
+
+        await websocket.accept(subprotocol="agent-studio.v1")
+        service = websocket.app.state.executions
+        cursor = after_sequence
+        try:
+            state, sequence = service.store.read_snapshot(execution_id)
+            await websocket.send_json({"type": "snapshot", "sequence": sequence, "state": state})
+            cursor = sequence
+            if after_sequence > sequence:
+                await websocket.send_json(
+                    {"type": "reconcile_required", "reason": "cursor_ahead_of_snapshot"}
+                )
+            elif after_sequence > 0:
+                cursor = after_sequence
+                for item in service.events_after(execution_id, after_sequence):
+                    if item["sequence"] != cursor + 1:
+                        await websocket.send_json(
+                            {"type": "reconcile_required", "reason": "event_sequence_gap"}
+                        )
+                        state, sequence = service.store.read_snapshot(execution_id)
+                        await websocket.send_json(
+                            {"type": "snapshot", "sequence": sequence, "state": state}
+                        )
+                        cursor = sequence
+                        break
+                    await websocket.send_json({"type": "event", "event": item})
+                    cursor = item["sequence"]
+                cursor = max(cursor, sequence)
+
+            while True:
+                latest_state, latest_sequence = await asyncio.to_thread(
+                    service.store.wait_for_change, execution_id, cursor, 15
+                )
+                if latest_sequence > cursor:
+                    events = service.events_after(execution_id, cursor)
+                    for item in events:
+                        if item["sequence"] != cursor + 1:
+                            await websocket.send_json(
+                                {"type": "reconcile_required", "reason": "event_sequence_gap"}
+                            )
+                            latest_state, latest_sequence = await asyncio.to_thread(
+                                service.store.read_snapshot, execution_id
+                            )
+                            await websocket.send_json(
+                                {
+                                    "type": "snapshot",
+                                    "sequence": latest_sequence,
+                                    "state": latest_state,
+                                }
+                            )
+                            cursor = latest_sequence
+                            break
+                        await websocket.send_json({"type": "event", "event": item})
+                        cursor = item["sequence"]
+                    cursor = max(cursor, latest_sequence)
+                    await websocket.send_json(
+                        {
+                            "type": "snapshot",
+                            "sequence": latest_sequence,
+                            "state": latest_state,
+                        }
+                    )
+                else:
+                    await websocket.send_json({"type": "heartbeat", "sequence": cursor})
+        except WebSocketDisconnect:
+            return
+        except ExecutionError, KeyError, StorageError:
+            try:
+                await websocket.send_json(
+                    {"type": "reconcile_required", "reason": "execution_snapshot_unavailable"}
+                )
+                await websocket.close(code=1012, reason="Execution state requires reconciliation")
+            except RuntimeError:
+                return
+
+    @app.get("/api/v1/agents/catalog")
+    def agent_catalog() -> dict[str, Any]:
+        manifest_path = files("agent_studio.agents").joinpath("data", "profiles-v1.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        roles = {
+            role: {
+                "approval_policy": policy["approval_policy"],
+                "default_sandbox": policy["sandbox"],
+                "allowed_skills": policy["allowed_skills"],
+            }
+            for role, policy in manifest["roles"].items()
+        }
+        return {
+            "schema_version": manifest["schema_version"],
+            "model": manifest["model"],
+            "service_tier": manifest["service_tier"],
+            "supported_efforts": ["low", "medium", "high", "xhigh"],
+            "roles": roles,
+            "skills": sorted(available_skill_ids()),
+            "permission_limitations": [
+                "El sandbox del workspace no equivale a aislamiento del sistema operativo.",
+                "Full access requiere autorización explícita y no es un sandbox.",
+                "Los procesos externos y el uso de herramientas multiagente no están completamente "
+                "observados.",
+            ],
+            "hooks": {
+                "policy": "verified_before_managed_session",
+                "installed_by_agent_studio": False,
+                "detail": "Agent Studio no instala hooks; Codex consulta los hooks del workspace "
+                "antes de iniciar una sesión gestionada.",
+            },
+        }
 
     @app.post("/api/v1/executions/{execution_id}/authorize")
     def authorize_execution(
@@ -505,7 +690,12 @@ def create_app(
 
     @app.get("/api/v1/settings")
     def get_settings(request: Request) -> dict[str, Any]:
-        return request.app.state.settings.get()
+        return {
+            **request.app.state.settings.get(),
+            "config_directory": str(config_home() / "agent-studio"),
+            "data_directory": str(agent_data_dir()),
+            "codex_config_directory": str(config_home() / "codex"),
+        }
 
     @app.patch("/api/v1/settings")
     def patch_settings(body: SettingsPatch, request: Request) -> dict[str, Any]:

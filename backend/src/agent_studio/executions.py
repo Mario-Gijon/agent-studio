@@ -599,25 +599,31 @@ class ExecutionStore:
         self.root = (data_dir or agent_data_dir()) / "executions"
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._thread_lock = threading.RLock()
+        self._lease_thread_lock = threading.RLock()
+        self._event_condition = threading.Condition(self._thread_lock)
 
     @contextmanager
     def active_lease(self):
-        path = self.root / ".active.lock"
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        if not self._lease_thread_lock.acquire(blocking=False):
+            raise ExecutionError("another Agent Studio execution supervisor is active")
+        fd: int | None = None
         try:
-            with self._thread_lock:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise ExecutionError(
-                        "another Agent Studio execution supervisor is active"
-                    ) from exc
-                yield
-        finally:
+            path = self.root / ".active.lock"
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ExecutionError(
+                    "another Agent Studio execution supervisor is active"
+                ) from exc
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            self._lease_thread_lock.release()
 
     def create(self, state: dict[str, Any]) -> dict[str, Any]:
         execution_id = state["execution_id"]
@@ -655,6 +661,79 @@ class ExecutionStore:
             raise ExecutionError("execution event journal and state require reconciliation")
         return deepcopy(state)
 
+    def read_snapshot(self, execution_id: str) -> tuple[dict[str, Any], int]:
+        """Read state and its durable sequence under the same event-state lock."""
+        folder = self._folder(execution_id)
+        if not (folder / "state.json").is_file():
+            raise KeyError("execution was not found")
+        lock_path = folder / ".event-state.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            envelope = self._state_store(execution_id).read()
+            state = envelope["state"]
+            if not isinstance(state, dict):
+                raise KeyError("execution was not found")
+            if self._last_event_sequence(execution_id) != envelope["sequence"]:
+                raise ExecutionError("execution event journal and state require reconciliation")
+            return deepcopy(state), envelope["sequence"]
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def read_events_snapshot(
+        self, execution_id: str, after_sequence: int
+    ) -> tuple[dict[str, Any], int, list[dict[str, Any]]]:
+        """Read state, event cursor, and replay events from one durable revision."""
+        if after_sequence < 0:
+            raise ValueError("execution event cursor is invalid")
+        folder = self._folder(execution_id)
+        if not (folder / "state.json").is_file():
+            raise KeyError("execution was not found")
+        lock_path = folder / ".event-state.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            envelope = self._state_store(execution_id).read()
+            state = envelope["state"]
+            if not isinstance(state, dict):
+                raise KeyError("execution was not found")
+            sequence = envelope["sequence"]
+            if self._last_event_sequence(execution_id) != sequence:
+                raise ExecutionError("execution event journal and state require reconciliation")
+            events = self.event_list(execution_id)
+            return (
+                deepcopy(state),
+                sequence,
+                [item for item in events if item["sequence"] > after_sequence],
+            )
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def list(self) -> list[dict[str, Any]]:
+        execution_ids = sorted(
+            folder.name
+            for folder in self.root.iterdir()
+            if folder.is_dir()
+            and ID_PATTERN.fullmatch(folder.name)
+            and (folder / "state.json").is_file()
+        )
+        return [self.read(execution_id) for execution_id in execution_ids]
+
+    def wait_for_change(
+        self, execution_id: str, after_sequence: int, timeout: float
+    ) -> tuple[dict[str, Any], int]:
+        """Block until a durable event is available or the heartbeat expires."""
+        if after_sequence < 0 or timeout <= 0 or timeout > 30:
+            raise ValueError("execution event wait arguments are invalid")
+        with self._event_condition:
+            state, sequence = self.read_snapshot(execution_id)
+            if sequence <= after_sequence:
+                self._event_condition.wait(timeout)
+                state, sequence = self.read_snapshot(execution_id)
+            return state, sequence
+
     def record(self, execution_id: str, event: str, details: dict[str, Any]) -> dict[str, Any]:
         return self.update(execution_id, event, details, lambda _state: None)
 
@@ -685,10 +764,13 @@ class ExecutionStore:
             }
             self._append_event(execution_id, item)
             store.replace({"schema_version": 1, "sequence": sequence, "state": state})
-            return deepcopy(state)
+            result = deepcopy(state)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
+        with self._event_condition:
+            self._event_condition.notify_all()
+        return result
 
     def event_list(self, execution_id: str) -> list[dict[str, Any]]:
         self.read(execution_id)
@@ -1009,8 +1091,20 @@ class ExecutionService:
     def get(self, execution_id: str) -> dict[str, Any]:
         return self.store.read(execution_id)
 
+    def list(self) -> list[dict[str, Any]]:
+        return sorted(self.store.list(), key=lambda item: item["created_at"], reverse=True)
+
     def events(self, execution_id: str) -> list[dict[str, Any]]:
         return self.store.event_list(execution_id)
+
+    def events_after(self, execution_id: str, after_sequence: int) -> list[dict[str, Any]]:
+        if after_sequence < 0:
+            raise ExecutionError("execution event cursor is invalid")
+        return [
+            item
+            for item in self.store.event_list(execution_id)
+            if item["sequence"] > after_sequence
+        ]
 
     def reauthorize_budget(self, execution_id: str) -> dict[str, Any]:
         """Bind an already renewed human budget to this unchanged execution."""
@@ -2223,10 +2317,9 @@ class ExecutionService:
             for milestone_id in state["milestone_order"]:
                 current = self.get(execution_id)
                 if milestone_id in current["completed_milestones"]:
-                    if (
-                        current["authorization"]["policy"]["allow_publish"]
-                        and not _milestone_publication_verified(current, milestone_id)
-                    ):
+                    if current["authorization"]["policy"][
+                        "allow_publish"
+                    ] and not _milestone_publication_verified(current, milestone_id):
                         # A restart may occur after the validated checkpoint was
                         # persisted but before _publish recorded its intent. Keep
                         # the hito completed, but finish its separately authorized

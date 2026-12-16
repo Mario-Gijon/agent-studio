@@ -12,6 +12,8 @@ node_modules/
 dist/
 coverage/
 .vite/
+frontend/test-results/
+frontend/playwright-report/
 
 # Local secrets and runtime state
 .env

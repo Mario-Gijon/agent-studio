@@ -228,3 +228,17 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 ## AS.05.1-D39 — Reanudar publicación posterior al checkpoint
 
 - Un checkpoint validado y un push verificado son fases distintas. Tras recuperar una ejecución interrumpida entre ambas, el supervisor comprueba los hitos ya validados y completa cada publicación pendiente antes de avanzar. El push vuelve a comprobar autorización vigente, cuota, worktree y remoto; un intento ambiguo se reconcilia y no se repite a ciegas. Se cubren crashes en hitos intermedios y finales con repositorio temporal y remoto bare.
+
+## AS.06-D40 — UI conectada al backend local existente
+
+- La interfaz mantiene Inicio, Proyectos, Historial y Ajustes, con preparación y detalle como vistas contextuales. React separa vistas, tipos/API, estado compartido y componentes; los estados se derivan de contratos persistidos, sin duplicar la política de backend como control único.
+- Se añaden solo lectura/listado/cursor de eventos, catálogo sanitizado de perfiles y datos de ruta. El WebSocket exige Origin local y token propio de Agent Studio, envía snapshot y eventos persistidos por secuencia y declara discontinuidad para reconciliar. El App Server no queda expuesto al navegador.
+- El diseño usa tokens CSS, Tailwind, Lucide, tipografía local del sistema con preferencia Inter, estilo oscuro compacto y layout adaptable. No se añade editor de ejecución, analítica decorativa ni operación Git no respaldada por servicios existentes.
+
+## AS.06-D41 — Prueba visual aislada y barrera de ejecución
+
+- Playwright usa Chromium y una aplicación de prueba separada con repositorio temporal, remoto bare, cuotas sintéticas y el App Server JSON-RPC simulado conectado al mismo supervisor. El endpoint de inicio simulado solo existe en `backend/tests/ui_test_app.py`; la API normal mantiene el bloqueo live de AS.05.1.
+- La suite recorre preparación, autorización, tres hitos, stream, pausa/reanudación, reconexión y recuperación Git por UI. Capturas sanitizadas locales cubren 1920×1080, 1366×768 y 390×844; no se publican ni incluyen datos de cuenta.
+- El lock que protege la lease del supervisor se separa del lock que usa el waiter de eventos. Se adquiere sin bloqueo sincrónico: una segunda coroutine no detiene el event loop antes de recibir rechazo por `flock`; las regresiones concurrentes y Playwright cubren ambos casos.
+- El backend no ofrece un stop definitivo distinto de la pausa recuperable; la UI muestra la opción Detener deshabilitada con ese motivo y no crea una ruta adicional.
+- Ningún test usa Codex real ni abre turnos. Las cuotas visibles en el test están identificadas como sintéticas. La interfaz normal continúa deshabilitando inicio live; AS.07/AS.08 y la decisión humana de riesgo permanecen pendientes.

@@ -1636,7 +1636,6 @@ class QuotaSupervisor:
         self,
         session: Any,
         client_message_id: str,
-        *,
         turn_id: str | None,
         status: str,
     ) -> None:

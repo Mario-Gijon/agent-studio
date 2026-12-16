@@ -476,7 +476,7 @@ async def test_turn_gate_records_owned_intent_and_dispatch_requires_open_admissi
         read_started=quota.clock(),
     )
     quota.before_turn_send(session, "low", "client-turn-1")
-    quota.turn_start_result(session, "client-turn-1", turn_id="turn-1", status="inProgress")
+    quota.turn_start_result(session, "client-turn-1", "turn-1", "inProgress")
 
     server.quota_event_received_monotonic = quota.clock() + 1
     with pytest.raises(BudgetPolicyError, match="newer quota event"):

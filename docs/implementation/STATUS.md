@@ -1,10 +1,14 @@
 # Estado de implementación
 
-**Hito actual:** AS.05.1 — Integración efectiva del runtime y recuperación de ejecuciones
+**Hito actual:** AS.06 — Interfaz gráfica completa de Agent Studio
 
-**Estado:** AS.01 y AS.02 aceptados externamente. AS.03 conserva AC01/AC03 parciales. AS.04 y AS.04.1 aceptados para continuar. AS.05.1 implementado y probado con App Server JSON-RPC simulado; revisión externa pendiente. Ejecución autónoma real deshabilitada y no autorizada. No avanzar a AS.06.
+**Estado:** AS.01, AS.02, AS.04 y AS.05.1 aceptados para continuar. AS.03 conserva AC01/AC03 parciales; AS.05 AC03/AC05 esperan validación integral real. AS.06 implementado y probado con fixture/App Server simulado; revisión externa pendiente. AS.07 no iniciado. Ejecución autónoma real deshabilitada y no autorizada.
 
 **Rama:** `feat/agent-studio-mvp`
+
+**SHA revisado de entrada para AS.06:** `87f710429ff60356fd117ede4504411a651a2b31`
+
+**Corrección de publicación previa, commit separado:** `f5b187f`
 
 **SHA revisado de entrada para AS.05:** `8e459e684fe7e8289566b347bbc0169d1539f998`
 
@@ -26,6 +30,8 @@
 - Corrección de concurrencia: el estado de cada tarea se persiste, las pausas de tareas activas quedan sin reanudación hasta reconciliar y fallos de persistencia al solicitar parada mantienen un bloqueo en memoria e intentan detener recursos de cuota propios.
 - Validación de la base AS.05: `./scripts/check.sh` completó con **217 pruebas backend**, Ruff, TypeScript, oxlint, build Vite y `git diff --check`.
 - Validación final de AS.05.1: `./scripts/check.sh` pasó con **233 pruebas backend en 5m39s**, Ruff, TypeScript, oxlint, build Vite y `git diff --check`. El `git diff --cached --check` se ejecuta tras preparar los archivos y antes de cada commit. Pruebas visuales no repetidas: no cambió el frontend.
+- AS.06 añade interfaz React/TypeScript en cuatro secciones, preparación/detalle contextuales, contratos de consulta y WebSocket autenticado con snapshot/reconciliación. El entorno de Playwright recorre tres hitos por el supervisor real con repositorio/remoto temporales, cuotas sintéticas y App Server simulado; la ruta de simulación no está registrada por la API normal. No se iniciaron turnos reales.
+- Validación final AS.06: `./scripts/check.sh` exit 0 con **238 pruebas backend**, Ruff, TypeScript, oxlint, **2 pruebas Vitest**, build Vite y ambos diff checks. Oxlint termina con avisos de hooks/efectos, sin errores. `npm --prefix frontend run test:e2e -- --grep 'full supervised flow'`: **1 passed**; Chromium comprobó interacción completa, navegación por teclado, foco visible, consola/red y overflow en los tres tamaños, con capturas locales sanitizadas en `/tmp/agent-studio-as06-evidence/`.
 
 - AS.03.1 corrige IDs de hitos, snapshots completos, gate de aprobación, concurrencia de escalados y revalidación de política. Resultados y límites individuales AS03-AC01–AC06 están en [AS.03.1.md](AS.03.1.md).
 - Consultas reales sin inferencia crearon tres sesiones efímeras distintas, una por rol; el servidor confirmó Luna, tier estándar, workspace, aprobación y sandbox. `hooks/list` fue compatible y vacío. No confirmó instrucciones, esfuerzo efectivo ni multi-agent por hilo; no hubo `turn/start`.
@@ -35,9 +41,9 @@
 ## Continuidad
 
 - Leer `AGENTS.md`, `README.md`, `docs/implementation/AS.01.1.md` y los documentos aprobados pertinentes antes del siguiente hito.
-- AS.03: base aceptada con AC01/AC03 parciales; riesgo cooperativo y procesos externos sin resolver. AS.04: aceptado para continuar. AS.05.1: implementación funcional y protocolo integrado por simulación, pendiente de revisión; no equivale a inferencia real. AS.06 no autorizado. AS.07: streaming y navegador/evidencia. AS.08: validación real integral de continuidad/compactación.
+- AS.03: base aceptada con AC01/AC03 parciales; riesgo cooperativo y procesos externos sin resolver. AS.04 y AS.05.1 aceptados para continuar. AS.05 AC03/AC05 aún requieren validación integral real. AS.06: implementación probada localmente, revisión externa pendiente; no equivale a inferencia real. No avanzar a AS.07. AS.08 conserva la validación real integral de continuidad/compactación.
 - La fuente objetiva debe ser eventos, estados, respuestas de herramientas, Git y scripts. No gastar inferencia en documentación derivable. No declarar hitos completados por desaparición de una sesión.
-- Antes de cualquier activación live aún se requieren decisión humana sobre riesgo cooperativo, verificación de políticas reales, ownership/reconciliación de sesiones tras reinicio y validación integral de contexto. AS.08 valida recuperación/compactación real. No avanzar a AS.06 antes de revisión externa.
+- Antes de cualquier activación live aún se requieren decisión humana sobre riesgo cooperativo, verificación de políticas reales, ownership/reconciliación de sesiones tras reinicio y validación integral de contexto. AS.08 valida recuperación/compactación real. AS.06 no altera esta barrera; esperar revisión externa antes de AS.07.
 
 ## AS.02
 

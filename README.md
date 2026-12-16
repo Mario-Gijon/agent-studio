@@ -1,6 +1,6 @@
 # Agent Studio
 
-Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. AS.05 adds a persisted deterministic execution supervisor exercised only through a data-only simulation; live autonomous execution remains hard-disabled.
+Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. AS.05/AS.05.1 add the persisted execution supervisor, simulated and Codex role executors, and conservative recovery. AS.06 supplies the desktop-first GUI. Live autonomous execution remains hard-disabled pending the required human decision and verification.
 
 ## Requirements
 
@@ -50,9 +50,13 @@ AS.03 adds versioned Orchestrator, Implementer, and Validator profiles, contextu
 
 AS.04 reads the real Codex account-wide `codex` bucket, requires fresh five-hour and weekly windows, and gates managed turn starts both before admission and before JSON-RPC dispatch. Per-execution budgets require a separate local authorization; the account-wide observed increment is not attributed to an individual agent. A stop closes admission before reconciling and interrupting owned turns. State and `usage.csv` use XDG data storage; snapshots from disk are stale after restart. See [AS.04.1.md](docs/implementation/AS.04.1.md) for the latest policy and interruption hardening.
 
-## AS.05 execution supervisor (simulation only)
+## AS.05 execution supervisor and role runtime
 
-AS.05 persists execution proposals, authorization bindings, milestone/task transitions, continuity packets, role/session identities, checks, findings, Git intents, checkpoints, and publication status under `XDG_DATA_HOME/agent-studio/executions/`. The deterministic simulator exercises dependent milestones against temporary Git repositories and a bare remote. It does not create Codex sessions, call `turn/start`, or perform real agent work. The `/start` API returns a locked response; there is no API path that can enable live inference. See [AS.05.md](docs/implementation/AS.05.md) for evidence and limitations.
+AS.05 persists execution proposals, authorization bindings, milestone/task transitions, continuity packets, role/session identities, checks, findings, Git intents, checkpoints, and publication status under `XDG_DATA_HOME/agent-studio/executions/`. AS.05.1 connects both the deterministic test executor and the Codex App Server role executor to the same supervisor. The public live-start API and `start_live()` remain hard-blocked; only the isolated test server can exercise Codex protocol simulation. See [AS.05.md](docs/implementation/AS.05.md) and [AS.05.1.md](docs/implementation/AS.05.1.md).
+
+## AS.06 graphical interface
+
+The React/TypeScript interface provides Inicio, Proyectos, Historial, Ajustes and contextual preparation/execution detail views. It uses the local API for projects, plan import/validation, Git state, permissions, quotas, authorization, execution state and recovery; execution updates use an authenticated local WebSocket with snapshot/event reconciliation. Live execution remains visibly disabled. The backend exposes recoverable pause but no final stop operation; the UI explains that limitation. The isolated Playwright test application uses a temporary repository, bare remote, synthetic quotas and a simulated App Server; that test-only route is not registered by the normal API. See [AS.06.md](docs/implementation/AS.06.md).
 
 ## Checks
 
@@ -69,6 +73,8 @@ git diff --cached --check
 
 Automated protocol tests use a simulated App Server and do not consume inference quota. The diagnostic reads (`account/read`, `model/list`, `account/rateLimits/read`) also do not start turns.
 
+Frontend checks also include `npm --prefix frontend test:e2e` for isolated Chromium interaction and viewport evidence.
+
 ## Project notes
 
 - Approved planning: `docs/planning/agent-studio-mvp/`
@@ -77,4 +83,4 @@ Automated protocol tests use a simulated App Server and do not consume inference
 - Current progress: `docs/implementation/STATUS.md`
 - Implementation decisions: `docs/implementation/DECISIONS_LOG.md`
 
-AS.01 and AS.02 are externally accepted. AS.03 remains accepted as a base with AC01/AC03 partial. AS.04.1 is implemented. AS.05 is under external review; live autonomous execution remains disabled pending the human risk decision and verification of the remaining AS.03 controls. Do not advance to AS.06 until authorized.
+AS.01, AS.02 and AS.04 remain accepted. AS.03 has AC01/AC03 partial. AS.05.1 was accepted for AS.06; AS.05 AC03/AC05 still await integral real validation. AS.06 is implemented and awaiting external review. Do not advance to AS.07. Live autonomous execution remains disabled pending a separate human risk decision and verification of the remaining AS.03 controls.

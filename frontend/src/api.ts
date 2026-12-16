@@ -1,64 +1,252 @@
-export type LoadState<T> =
-  | { state: "loading" }
-  | { state: "ready"; value: T }
-  | { state: "error"; message: string };
+import type {
+  AgentCatalog,
+  AppSettings,
+  BackendHealth,
+  BudgetProposal,
+  BudgetWindowConfig,
+  CodexModel,
+  CodexQuotas,
+  CodexStatus,
+  ExecutionEvent,
+  ExecutionPolicy,
+  ExecutionState,
+  GitReview,
+  PlanDetails,
+  PlanSummary,
+  Preparation,
+  Project,
+  TestEnvironment,
+} from "./api/types";
 
-export type BackendHealth = { status: string; service: string };
+export * from "./api/types";
 
-export type CodexStatus = {
-  connected: boolean;
-  state: string;
-  protocol_version: string;
-  cli_version: string | null;
-  server_version: string | null;
-  message?: string;
-  authentication: {
-    state: "authenticated" | "unauthenticated" | "unknown" | "unavailable";
-    provider: string | null;
-    plan: string | null;
-  };
-};
+const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://127.0.0.1:8000";
 
-export type CodexModel =
-  | { available: false; model: string; reason: string | null }
-  | {
-      available: true;
-      model: string;
-      display_name: string | null;
-      is_catalog_default: boolean;
-      supported_reasoning_efforts: string[];
-      standard_tier_requested: string;
-      multi_agent_version: string | null;
-      reason: null;
-    };
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly issues: unknown[];
 
-export type QuotaWindow = {
-  used_percent: number;
-  remaining_percent: number;
-  window_duration_minutes: number;
-  resets_at: string | null;
-};
-
-export type CodexQuotas = {
-  available: boolean;
-  bucket: string;
-  ordinary_usage_allowed: boolean | null;
-  windows: { five_hours: QuotaWindow | null; weekly: QuotaWindow | null };
-  sampled_at: string;
-  reason: string | null;
-};
-
-const apiBase = import.meta.env.VITE_API_BASE_URL ?? "";
-
-async function get<T>(path: string): Promise<T> {
-  const response = await fetch(`${apiBase}${path}`, { headers: { Accept: "application/json" } });
-  if (!response.ok) {
-    throw new Error(response.status === 503 ? "Backend o Codex no disponible" : `Error HTTP ${response.status}`);
+  constructor(
+    message: string,
+    status: number,
+    issues: unknown[] = [],
+  ) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.issues = issues;
   }
-  return (await response.json()) as T;
 }
 
-export const fetchBackendHealth = () => get<BackendHealth>("/health");
-export const fetchCodexStatus = () => get<CodexStatus>("/api/v1/codex/status");
-export const fetchCodexModel = () => get<CodexModel>("/api/v1/codex/models");
-export const fetchCodexQuotas = () => get<CodexQuotas>("/api/v1/codex/quotas");
+class AgentStudioApi {
+  private localToken: string | null = null;
+  private tokenPromise: Promise<string> | null = null;
+
+  async initialize(): Promise<string> {
+    if (this.localToken) return this.localToken;
+    if (!this.tokenPromise) {
+      this.tokenPromise = this.requestToken().finally(() => {
+        this.tokenPromise = null;
+      });
+    }
+    this.localToken = await this.tokenPromise;
+    return this.localToken;
+  }
+
+  private async requestToken(): Promise<string> {
+    const response = await fetch(this.url("/api/v1/local-token"), {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (!response.ok) throw new ApiRequestError("No se pudo habilitar la API local", response.status);
+    const data = (await response.json()) as { token?: string };
+    if (!data.token) throw new ApiRequestError("La API local no entregó autorización", response.status);
+    return data.token;
+  }
+
+  private url(path: string): string {
+    return new URL(path, apiBase.endsWith("/") ? apiBase : `${apiBase}/`).toString();
+  }
+
+  private async request<T>(path: string, init?: RequestInit, mutating = false): Promise<T> {
+    const headers = new Headers(init?.headers);
+    headers.set("Accept", "application/json");
+    if (mutating) {
+      headers.set("Content-Type", headers.get("Content-Type") ?? "application/json");
+      headers.set("X-Agent-Studio-Token", await this.initialize());
+    }
+    const response = await fetch(this.url(path), {
+      ...init,
+      headers,
+      credentials: "omit",
+    });
+    if (!response.ok) {
+      let payload: { detail?: string | { message?: string; issues?: unknown[] } } = {};
+      try {
+        payload = (await response.json()) as typeof payload;
+      } catch {
+        // Keep transport failures generic; response bodies can contain private paths.
+      }
+      const detail = payload.detail;
+      const message = typeof detail === "string" ? detail : detail?.message;
+      const issues = typeof detail === "object" && Array.isArray(detail?.issues) ? detail.issues : [];
+      throw new ApiRequestError(message ?? `La API rechazó la operación (${response.status})`, response.status, issues);
+    }
+    if (response.status === 204) return undefined as T;
+    return (await response.json()) as T;
+  }
+
+  get<T>(path: string): Promise<T> {
+    return this.request<T>(path);
+  }
+
+  post<T>(path: string, body?: unknown): Promise<T> {
+    return this.request<T>(
+      path,
+      { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) },
+      true,
+    );
+  }
+
+  patch<T>(path: string, body: unknown): Promise<T> {
+    return this.request<T>(path, { method: "PATCH", body: JSON.stringify(body) }, true);
+  }
+
+  delete<T>(path: string): Promise<T> {
+    return this.request<T>(path, { method: "DELETE" }, true);
+  }
+
+  uploadArchive(projectId: string, file: File): Promise<PlanSummary> {
+    return this.request<PlanSummary>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/plans/archive`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/zip",
+          "X-Plan-Source-Name": file.name,
+        },
+        body: file,
+      },
+      true,
+    );
+  }
+
+  async uploadFolder(projectId: string, files: FileList): Promise<PlanSummary> {
+    const entries = await Promise.all(
+      Array.from(files).map(async (file) => ({
+        path: file.webkitRelativePath || file.name,
+        content_base64: await fileAsBase64(file),
+      })),
+    );
+    return this.post<PlanSummary>(`/api/v1/projects/${encodeURIComponent(projectId)}/plans/folder`, {
+      source_name: files[0]?.webkitRelativePath.split("/")[0] ?? "Carpeta de plan",
+      files: entries,
+    });
+  }
+
+  streamUrl(executionId: string, afterSequence: number): string {
+    const url = new URL(
+      `/api/v1/executions/${encodeURIComponent(executionId)}/stream`,
+      apiBase.endsWith("/") ? apiBase : `${apiBase}/`,
+    );
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("after_sequence", String(afterSequence));
+    return url.toString();
+  }
+
+  async openExecutionStream(executionId: string, afterSequence: number): Promise<WebSocket> {
+    const token = await this.initialize();
+    return new WebSocket(this.streamUrl(executionId, afterSequence), [
+      "agent-studio.v1",
+      `agent-studio-token.${token}`,
+    ]);
+  }
+}
+
+async function fileAsBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const chunkSize = 3 * 8192;
+  let encoded = "";
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
+    encoded += btoa(String.fromCharCode(...chunk));
+  }
+  return encoded;
+}
+
+export const api = new AgentStudioApi();
+
+export const fetchBackendHealth = () => api.get<BackendHealth>("/health");
+export const fetchCodexStatus = () => api.get<CodexStatus>("/api/v1/codex/status");
+export const fetchCodexModel = () => api.get<CodexModel>("/api/v1/codex/models");
+export const fetchCodexQuotas = () => api.get<CodexQuotas>("/api/v1/quotas/status");
+export const fetchProjects = () => api.get<{ projects: Project[] }>("/api/v1/projects");
+export const fetchExecutions = () => api.get<{ executions: ExecutionState[] }>("/api/v1/executions");
+export const fetchAgentCatalog = () => api.get<AgentCatalog>("/api/v1/agents/catalog");
+export const fetchSettings = () => api.get<AppSettings>("/api/v1/settings");
+export const fetchTestEnvironment = () => api.get<TestEnvironment>("/api/v1/test/environment");
+export const fetchProjectReview = (id: string) => api.get<GitReview>(`/api/v1/projects/${encodeURIComponent(id)}`);
+export const fetchPlans = (id: string) => api.get<{ plans: PlanSummary[] }>(`/api/v1/projects/${encodeURIComponent(id)}/plans`);
+export const fetchPlanDetails = (projectId: string, snapshotId: string) =>
+  api.get<PlanDetails>(`/api/v1/projects/${encodeURIComponent(projectId)}/plans/${encodeURIComponent(snapshotId)}`);
+export const fetchPreparation = (id: string) => api.get<Preparation>(`/api/v1/preparations/${encodeURIComponent(id)}`);
+export const fetchExecution = (id: string) => api.get<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}`);
+export const fetchExecutionEvents = (id: string, after = 0) =>
+  api.get<{ events: ExecutionEvent[]; last_sequence: number; reconcile_required: boolean; state?: ExecutionState | null }>(
+    `/api/v1/executions/${encodeURIComponent(id)}/events?after_sequence=${after}`,
+  );
+export const fetchBudget = (id: string) => api.get<Record<string, unknown>>(`/api/v1/budgets/${encodeURIComponent(id)}`);
+export const openExecutionStream = (id: string, sequence: number) => api.openExecutionStream(id, sequence);
+
+export function proposeBudget(body: {
+  execution_id: string;
+  project_id: string;
+  plan_hash: string;
+  five_hours: BudgetWindowConfig;
+  weekly: BudgetWindowConfig;
+}): Promise<BudgetProposal> {
+  return api.post("/api/v1/budgets/proposals", body);
+}
+
+export function authorizeBudget(executionId: string, proposal: BudgetProposal) {
+  return api.post<Record<string, unknown>>(`/api/v1/budgets/${encodeURIComponent(executionId)}/authorize`, {
+    proposal_id: proposal.proposal_id,
+    digest: proposal.digest,
+  });
+}
+
+export function proposePreparation(projectId: string, body: {
+  snapshot_id: string;
+  base_ref: string;
+  target_branch: string;
+  branch_mode: "new" | "continue";
+  remote: string | null;
+}) {
+  return api.post<Preparation>(`/api/v1/projects/${encodeURIComponent(projectId)}/preparations`, body);
+}
+
+export function proposeExecution(body: {
+  execution_id: string;
+  project_id: string;
+  snapshot_id: string;
+  preparation_id: string;
+  policy: ExecutionPolicy;
+}) {
+  return api.post<ExecutionState>("/api/v1/executions/proposals", body);
+}
+
+export const authorizePreparation = (id: string, digest: string) =>
+  api.post<Record<string, unknown>>(`/api/v1/preparations/${encodeURIComponent(id)}/authorize`, { authorization_digest: digest });
+export const createPreparationWorktree = (id: string) =>
+  api.post<Record<string, unknown>>(`/api/v1/preparations/${encodeURIComponent(id)}/worktree`);
+export const authorizeExecution = (id: string, digest: string) =>
+  api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/authorize`, { digest });
+export const pauseExecution = (id: string) =>
+  api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/pause`, { reason: "manual_pause" });
+export const resumeExecution = (id: string) => api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/resume`);
+export const reconcileExecution = (id: string) => api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/reconcile`);
+export const reauthorizeExecutionBudget = (id: string) =>
+  api.post<Record<string, unknown>>(`/api/v1/executions/${encodeURIComponent(id)}/budget-reauthorize`);
+export const simulateExecutionInTestEnvironment = (id: string) =>
+  api.post<ExecutionState>(`/api/v1/test/executions/${encodeURIComponent(id)}/simulate`);

@@ -1398,9 +1398,9 @@ async def test_restart_after_checkpoint_publishes_completed_milestone_before_adv
     interrupted = service.get("run.sim01")
     assert interrupted["state"] == "RECOVERY_REQUIRED"
     assert interrupted["completed_milestones"] == ids[: crash_after_index + 1]
-    assert [
-        item["milestone_id"] for item in interrupted["publication"]["history"]
-    ] == ids[:crash_after_index]
+    assert [item["milestone_id"] for item in interrupted["publication"]["history"]] == ids[
+        :crash_after_index
+    ]
     assert len(interrupted["checkpoints"]) == crash_after_index + 1
 
     reconciled = await service.reconcile("run.sim01")
@@ -1427,6 +1427,41 @@ def test_execution_state_rejects_illegal_transition() -> None:
     state = {"state": "COMPLETED"}
     with pytest.raises(ExecutionError, match="invalid execution transition"):
         _transition_execution(state, "RUNNING")
+
+
+def test_execution_store_list_snapshot_and_event_cursor(tmp_path: Path) -> None:
+    service, _quota, _prepared, _ids = _harness(tmp_path)
+    state, sequence = service.store.read_snapshot("run.sim01")
+    assert state["execution_id"] == "run.sim01"
+    assert sequence == service.events("run.sim01")[-1]["sequence"]
+    assert [item["execution_id"] for item in service.list()] == ["run.sim01"]
+
+    service.store.record("run.sim01", "test.snapshot_update", {"safe": True})
+    changed_state, changed_sequence = service.store.wait_for_change(
+        "run.sim01", sequence, timeout=1
+    )
+    assert changed_state["execution_id"] == "run.sim01"
+    assert changed_sequence == sequence + 1
+    events = service.events_after("run.sim01", sequence)
+    assert [item["event"] for item in events] == ["test.snapshot_update"]
+    event_state, event_sequence, event_page = service.store.read_events_snapshot(
+        "run.sim01", sequence
+    )
+    assert event_state["execution_id"] == "run.sim01"
+    assert event_sequence == sequence + 1
+    assert [item["sequence"] for item in event_page] == [event_sequence]
+
+
+def test_execution_lease_does_not_block_stream_event_waiters(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    service, _quota, _prepared, _ids = _harness(tmp_path)
+    _state, sequence = service.store.read_snapshot("run.sim01")
+    with ThreadPoolExecutor(max_workers=1) as pool, service.store.active_lease():
+        waiter = pool.submit(service.store.wait_for_change, "run.sim01", sequence, 1)
+        service.store.record("run.sim01", "test.stream_update", {"state": "READY"})
+        _updated_state, updated_sequence = waiter.result(timeout=1)
+    assert updated_sequence == sequence + 1
 
 
 @pytest.mark.asyncio
