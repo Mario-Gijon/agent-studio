@@ -175,6 +175,19 @@
       "title": "Effort",
       "type": "string"
     },
+    "effort_escalation_reason": {
+      "anyOf": [
+        {
+          "maxLength": 1000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Effort Escalation Reason"
+    },
     "permission": {
       "$ref": "#/$defs/ContractPermission"
     },

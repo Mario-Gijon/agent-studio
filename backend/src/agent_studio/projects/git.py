@@ -456,6 +456,77 @@ class GitService:
             raise GitOperationError("Git returned an invalid commit tree id")
         return value
 
+    def commit_identity(self, worktree: Path, commit_sha: str) -> dict[str, Any]:
+        """Return the exact Git identity fields used to reconcile an interrupted commit."""
+        if not re.fullmatch(r"[0-9a-f]{40,64}", commit_sha):
+            raise GitOperationError("Commit identity is invalid")
+        raw = self.runner.run(
+            worktree,
+            "show",
+            "-s",
+            "--format=%H%x00%T%x00%P%x00%s%x00%B",
+            "--no-show-signature",
+            "--end-of-options",
+            commit_sha,
+        ).stdout
+        fields = raw.rstrip(b"\n").split(b"\x00", 4)
+        if len(fields) != 5:
+            raise GitOperationError("Git returned an invalid commit identity")
+        try:
+            actual_sha, tree_sha, parent_text, subject, message = [
+                field.decode("utf-8").rstrip("\n") for field in fields
+            ]
+        except UnicodeDecodeError as exc:
+            raise GitOperationError("Git returned a non-UTF-8 commit identity") from exc
+        parents = parent_text.split() if parent_text else []
+        if (
+            actual_sha != commit_sha
+            or not re.fullmatch(r"[0-9a-f]{40,64}", tree_sha)
+            or any(not re.fullmatch(r"[0-9a-f]{40,64}", parent) for parent in parents)
+        ):
+            raise GitOperationError("Git returned malformed commit identity fields")
+        if len(parents) != 1:
+            paths: list[str] = []
+        else:
+            changed = self.runner.run(
+                worktree,
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                parents[0],
+                commit_sha,
+            ).stdout
+            try:
+                paths = sorted(path.decode("utf-8") for path in changed.split(b"\x00") if path)
+            except UnicodeDecodeError as exc:
+                raise GitOperationError("Git returned a non-UTF-8 checkpoint path") from exc
+        return {
+            "commit_sha": actual_sha,
+            "tree_sha": tree_sha,
+            "parents": parents,
+            "subject": subject,
+            "message": message,
+            "files": paths,
+        }
+
+    def is_ancestor(self, worktree: Path, ancestor_sha: str, descendant_sha: str) -> bool:
+        for value in (ancestor_sha, descendant_sha):
+            if not re.fullmatch(r"[0-9a-f]{40,64}", value):
+                raise GitOperationError("Commit ancestry identity is invalid")
+        result = self.runner.run(
+            worktree,
+            "merge-base",
+            "--is-ancestor",
+            ancestor_sha,
+            descendant_sha,
+            check=False,
+        )
+        if result.returncode not in {0, 1}:
+            raise GitOperationError("Git could not verify commit ancestry")
+        return result.returncode == 0
+
     def stage_and_commit(
         self,
         worktree: Path,

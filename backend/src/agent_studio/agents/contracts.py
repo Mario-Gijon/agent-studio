@@ -75,6 +75,7 @@ class TaskRequest(ContractModel):
     workspace: str = Field(min_length=1, max_length=4096)
     model: Literal["gpt-6-luna"] = CODEX_MODEL
     effort: str
+    effort_escalation_reason: str | None = Field(default=None, max_length=1000)
     permission: ContractPermission
     expected_deliverables: list[str] = Field(min_length=1, max_length=64)
 
@@ -82,6 +83,8 @@ class TaskRequest(ContractModel):
     def validate_request(self) -> TaskRequest:
         if self.effort not in ALLOWED_EFFORTS:
             raise ValueError("unsupported reasoning effort")
+        if self.effort_escalation_reason is not None and not self.effort_escalation_reason.strip():
+            raise ValueError("effort escalation reason must contain a technical justification")
         if self.requesting_role != ContractRole.ORCHESTRATOR:
             raise ValueError("only Orchestrator can issue a delegated task")
         if self.parent_task_id is not None:

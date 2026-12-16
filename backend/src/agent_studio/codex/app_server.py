@@ -23,7 +23,7 @@ from agent_studio.agents.configuration import (
     validate_permission_profile,
     validate_resolved_profile,
 )
-from agent_studio.codex.events import BoundedEventStream
+from agent_studio.codex.events import BoundedEventStream, EventStreamInvalidatedError
 from agent_studio.codex.rpc import (
     JsonRpcClient,
     JsonRpcError,
@@ -70,6 +70,10 @@ class SessionPolicyError(CodexUnavailableError):
 
 class SessionOwnershipError(CodexUnavailableError):
     """An operation targets a thread or turn not owned by this adapter."""
+
+
+class SafeSessionReplacementRequired(SessionOwnershipError):
+    """An owned idle thread is fully reconciled but cannot be resumed safely."""
 
 
 class TurnStartAmbiguousError(CodexUnavailableError):
@@ -215,6 +219,13 @@ class CodexAppServer:
         self.turn_start_gate: TurnStartGate | None = None
         self.turn_start_result_handler: TurnStartResultHandler | None = None
         self.turn_start_dispatch_guard: TurnStartDispatchGuard | None = None
+        self.execution_effort_authorizer: Callable[..., Any] | None = None
+        self.execution_effort_result_handler: Callable[..., None] | None = None
+        self.execution_turn_intent_handler: Callable[..., None] | None = None
+        self.execution_turn_result_handler: Callable[..., None] | None = None
+        self.execution_turn_terminal_handler: Callable[..., None] | None = None
+        self.execution_compaction_authorizer: Callable[..., None] | None = None
+        self.execution_context_compacted_handler: Callable[..., None] | None = None
         self.session_violation_handler: SessionViolationHandler | None = None
         self.inference_preflight_failure_handler: InferencePreflightFailureHandler | None = None
         self.latest_quota_event_monotonic: float | None = None
@@ -230,6 +241,11 @@ class CodexAppServer:
             and not self._event_task.done()
             and not self._closing
         )
+
+    @property
+    def protocol_simulation(self) -> bool:
+        """Only a test adapter can opt into the simulated execution evidence mode."""
+        return False
 
     @property
     def server_version(self) -> str | None:
@@ -645,6 +661,180 @@ class CodexAppServer:
         session.native_delegation_config_requested = True
         return session
 
+    async def recover_agent_session(
+        self,
+        *,
+        thread_id: str,
+        session_id: str,
+        workspace: str | Path,
+        task_id: str,
+        profile: AgentProfile,
+        known_turns: dict[str, dict[str, Any]],
+    ) -> ManagedSession:
+        """Restore only a persisted Agent Studio session after verifying its history."""
+        try:
+            validate_resolved_profile(profile)
+        except AgentConfigurationError as exc:
+            raise SessionPolicyError("persisted role profile is no longer authorized") from exc
+        root = _absolute_directory(workspace)
+        existing = self._sessions.get(thread_id)
+        if existing is not None:
+            if (
+                existing.session_id != session_id
+                or existing.workspace != root
+                or existing.task_id != task_id
+                or existing.agent_profile is None
+                or existing.agent_profile.profile_id != profile.profile_id
+            ):
+                raise SessionOwnershipError(
+                    "persisted role session conflicts with current ownership"
+                )
+        if not isinstance(session_id, str) or not session_id or not isinstance(task_id, str):
+            raise SessionOwnershipError("persisted role session identity is invalid")
+        permission = profile.permission
+        baseline = await self._request("thread/read", {"threadId": thread_id, "includeTurns": True})
+        thread = baseline.get("thread") if isinstance(baseline, dict) else None
+        if (
+            not isinstance(thread, dict)
+            or thread.get("id") != thread_id
+            or thread.get("cwd") != str(root)
+            or thread.get("model") != CODEX_MODEL
+        ):
+            raise SessionOwnershipError("persisted Codex thread identity could not be verified")
+        runtime_turns = await self._list_full_turns(thread_id)
+        runtime_by_id = {
+            item["id"]: item
+            for item in runtime_turns
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        if set(runtime_by_id) != set(known_turns):
+            raise SessionOwnershipError(
+                "Codex turn history differs from persisted Agent Studio ownership"
+            )
+        restored_turns: dict[str, ManagedTurn] = {}
+        for turn_id, saved in known_turns.items():
+            observed = runtime_by_id[turn_id]
+            status = observed.get("status")
+            if (
+                status not in TERMINAL_TURN_STATES
+                or saved.get("status") != status
+                or not isinstance(saved.get("requested_effort"), str)
+            ):
+                raise TurnStartAmbiguousError("persisted role turn is not confirmed terminal")
+            restored_turns[turn_id] = ManagedTurn(
+                turn_id=turn_id,
+                client_user_message_id=f"recovered:{turn_id}",
+                requested_effort=saved["requested_effort"],
+                status=status,
+                terminal_event_seen=True,
+            )
+        if _thread_state(baseline) != "idle":
+            raise TurnStartAmbiguousError("persisted Codex thread status is active or unconfirmed")
+        if existing is None:
+            session = ManagedSession(
+                session_id=session_id,
+                thread_id=thread_id,
+                workspace=root,
+                role=profile.role.value,
+                task_id=task_id,
+                approval_policy=permission.approval_policy,
+                sandbox=permission.sandbox,
+                ephemeral=False,
+                delegation_disable_requested=True,
+                process_delegation_disable_flags_requested=self._delegation_disabled_in_command(),
+                model_fallback_disable_requested=True,
+                # The persisted ownership record and complete thread history were
+                # verified above. resume_session now rechecks the effective policy
+                # against the runtime before this restored session can be used.
+                policy_confirmed=True,
+                agent_profile=profile,
+                permission_requested=permission,
+                turns=restored_turns,
+                current_effort=profile.initial_effort,
+            )
+        else:
+            session = existing
+            for prior_turn in session.turns.values():
+                if prior_turn.status in TERMINAL_TURN_STATES:
+                    self._release_turn_slot(session, prior_turn.slot_token)
+            session.turns = restored_turns
+            session.active_turn_id = None
+            session.start_uncertain = False
+            session.current_effort = profile.initial_effort
+        self._sessions[thread_id] = session
+        self._sessions_by_local_id[session_id] = session
+        try:
+            await self.resume_session(thread_id)
+        except Exception as exc:
+            self._sessions.pop(thread_id, None)
+            self._sessions_by_local_id.pop(session_id, None)
+            try:
+                latest = await self._request(
+                    "thread/read", {"threadId": thread_id, "includeTurns": True}
+                )
+                latest_thread = latest.get("thread") if isinstance(latest, dict) else None
+                if (
+                    not isinstance(latest_thread, dict)
+                    or latest_thread.get("id") != thread_id
+                    or latest_thread.get("cwd") != str(root)
+                    or latest_thread.get("model") != CODEX_MODEL
+                    or _thread_state(latest) != "idle"
+                ):
+                    raise SessionOwnershipError("owned thread is no longer confirmed idle")
+                latest_turns = await self._list_full_turns(thread_id)
+                latest_by_id = {
+                    turn.get("id"): turn.get("status")
+                    for turn in latest_turns
+                    if isinstance(turn, dict) and isinstance(turn.get("id"), str)
+                }
+                known_statuses = {
+                    turn_id: saved.get("status") for turn_id, saved in known_turns.items()
+                }
+                if latest_by_id != known_statuses or any(
+                    status not in TERMINAL_TURN_STATES for status in latest_by_id.values()
+                ):
+                    raise SessionOwnershipError(
+                        "owned thread history changed while confirming a replacement"
+                    )
+            except Exception as reconcile_exc:
+                raise SessionOwnershipError(
+                    "owned thread could not be proven idle for replacement"
+                ) from reconcile_exc
+            raise SafeSessionReplacementRequired(
+                "owned idle session could not be resumed; a fresh authorized session is required"
+            ) from exc
+        return session
+
+    def record_execution_context_compacted(self, thread_id: str, source_turn_id: str) -> None:
+        """Persist the source turn's successful native context recovery."""
+        session = self._owned_session(thread_id)
+        if (
+            session.agent_profile is not None
+            and self.execution_context_compacted_handler is not None
+        ):
+            self.execution_context_compacted_handler(session, source_turn_id)
+
+    async def _list_full_turns(self, thread_id: str) -> list[dict[str, Any]]:
+        cursor: str | None = None
+        turns: list[dict[str, Any]] = []
+        for _ in range(20):
+            params: dict[str, Any] = {
+                "threadId": thread_id,
+                "itemsView": "full",
+                "limit": 100,
+                "sortDirection": "asc",
+            }
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await self._request("thread/turns/list", params)
+            if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+                raise CodexUnavailableError("Codex returned an invalid persisted turn history")
+            turns.extend(item for item in response["data"] if isinstance(item, dict))
+            cursor = response.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                return turns
+        raise CodexUnavailableError("Codex turn history exceeded the supported page limit")
+
     async def resume_thread(self, thread_id: str, cwd: str | Path | None = None) -> dict[str, Any]:
         session = self._owned_session(thread_id)
         if cwd is not None and _absolute_directory(cwd) != session.workspace:
@@ -668,11 +858,26 @@ class CodexAppServer:
             raise ValueError(f"unsupported reasoning effort: {effort}")
         escalation_key: tuple[str, str, str] | None = None
         is_escalation = False
+        persistent_effort = (
+            session.agent_profile is not None
+            and session.agent_profile.execution_id is not None
+            and self.execution_effort_authorizer is not None
+        )
+        if persistent_effort and any(
+            handler is None
+            for handler in (
+                self.execution_effort_result_handler,
+                self.execution_turn_intent_handler,
+                self.execution_turn_result_handler,
+            )
+        ):
+            raise SessionPolicyError("durable execution effort and turn tracking is unavailable")
         if session.agent_profile is not None:
             profile = session.agent_profile
             if effort not in profile.allowed_efforts:
                 raise SessionPolicyError("requested effort exceeds this role and milestone profile")
-            escalation_key = _profile_effort_key(profile)
+            if not persistent_effort:
+                escalation_key = _profile_effort_key(profile)
         if approval_policy is not None and approval_policy != session.approval_policy:
             raise SessionPolicyError(
                 "turn approval policy differs from the authorized session policy"
@@ -695,6 +900,15 @@ class CodexAppServer:
             client_message_id = str(uuid.uuid4())
             session.turn_slot_token = client_message_id
             request_maybe_active = False
+            execution_effort_reserved = False
+            execution_turn_intent_created = False
+            turn_result_notified = False
+
+            def notify_result(turn_id: str | None, result_status: str) -> None:
+                nonlocal turn_result_notified
+                turn_result_notified = True
+                self._notify_turn_start_result(session, client_message_id, turn_id, result_status)
+
             try:
                 # Revalidate after every wait. Hook state, events and available
                 # quota can change while a session waits for its turn slot.
@@ -740,7 +954,29 @@ class CodexAppServer:
                             session, effort, escalation_key, escalation_reason
                         )
                     elif session.agent_profile is not None:
-                        raise SessionPolicyError("profile effort scope is unavailable")
+                        if persistent_effort:
+                            self.execution_effort_authorizer(
+                                session, effort, client_message_id, escalation_reason
+                            )
+                            execution_effort_reserved = True
+                        else:
+                            raise SessionPolicyError("profile effort scope is unavailable")
+                    if (
+                        session.agent_profile is not None
+                        and persistent_effort
+                        and escalation_key is None
+                        and not execution_effort_reserved
+                    ):
+                        self.execution_effort_authorizer(
+                            session, effort, client_message_id, escalation_reason
+                        )
+                        execution_effort_reserved = True
+                    if (
+                        self.execution_turn_intent_handler is not None
+                        and session.agent_profile is not None
+                    ):
+                        self.execution_turn_intent_handler(session, client_message_id, effort)
+                        execution_turn_intent_created = True
                     if is_escalation and escalation_key is not None:
                         self._milestone_escalations[escalation_key] = EscalationReservation(
                             state="reserved", thread_id=thread_id, effort=effort
@@ -791,9 +1027,7 @@ class CodexAppServer:
                     )
                 except JsonRpcPreSendError as exc:
                     session.starting_turn = False
-                    self._notify_turn_start_result(
-                        session, client_message_id, None, "rejected_confirmed"
-                    )
+                    notify_result(None, "rejected_confirmed")
                     self._reject_escalation(session, escalation_key)
                     self._release_turn_slot(session, client_message_id)
                     request_maybe_active = False
@@ -803,7 +1037,7 @@ class CodexAppServer:
                 except (JsonRpcTimeoutError, JsonRpcTransportError) as exc:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    notify_result(None, "ambiguous")
                     await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                     raise TurnStartAmbiguousError(
                         "turn/start transport ended ambiguously; outcome was reconciled "
@@ -812,7 +1046,7 @@ class CodexAppServer:
                 except asyncio.CancelledError:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    notify_result(None, "ambiguous")
                     try:
                         await asyncio.shield(
                             self._reconcile_ambiguous_start(session, known_ids, client_message_id)
@@ -822,9 +1056,7 @@ class CodexAppServer:
                     raise
                 except JsonRpcError:
                     session.starting_turn = False
-                    self._notify_turn_start_result(
-                        session, client_message_id, None, "rejected_confirmed"
-                    )
+                    notify_result(None, "rejected_confirmed")
                     self._reject_escalation(session, escalation_key)
                     self._release_turn_slot(session, client_message_id)
                     request_maybe_active = False
@@ -838,13 +1070,13 @@ class CodexAppServer:
                 }:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    notify_result(None, "ambiguous")
                     await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                     raise TurnStartAmbiguousError("Codex returned an invalid turn start response")
                 if turn_id in session.turns:
                     self._mark_ambiguous_start(session, known_ids, client_message_id)
                     self._mark_escalation_ambiguous(session, escalation_key, effort)
-                    self._notify_turn_start_result(session, client_message_id, None, "ambiguous")
+                    notify_result(None, "ambiguous")
                     await self._reconcile_ambiguous_start(session, known_ids, client_message_id)
                     raise TurnStartAmbiguousError("Codex reused a turn identifier")
                 if is_escalation:
@@ -864,7 +1096,7 @@ class CodexAppServer:
                 session.start_uncertain = False
                 session.pending_baseline_turn_ids = None
                 session.pending_client_message_id = None
-                self._notify_turn_start_result(session, client_message_id, turn_id, status)
+                notify_result(turn_id, status)
                 await self._replay_early_turn_events(session, turn_id)
                 if record.status in TERMINAL_TURN_STATES:
                     self._release_turn_slot(session, record.slot_token)
@@ -884,6 +1116,11 @@ class CodexAppServer:
                     "escalation_reason": (escalation_reason if is_escalation else None),
                 }
             except BaseException:
+                if execution_turn_intent_created and not turn_result_notified:
+                    notify_result(
+                        None,
+                        "ambiguous" if request_maybe_active else "rejected_confirmed",
+                    )
                 if not request_maybe_active:
                     self._reject_escalation(session, escalation_key)
                     self._release_turn_slot(session, client_message_id)
@@ -896,12 +1133,38 @@ class CodexAppServer:
         turn_id: str | None,
         status: str,
     ) -> None:
-        callback = self.turn_start_result_handler
-        if callback is None:
-            return
-        try:
-            callback(session, client_message_id, turn_id, status)
-        except Exception as exc:
+        callbacks: list[Callable[[], None]] = []
+        if self.turn_start_result_handler is not None:
+            callbacks.append(
+                lambda: self.turn_start_result_handler(session, client_message_id, turn_id, status)
+            )
+        if session.agent_profile is not None and self.execution_effort_result_handler is not None:
+            effort_outcome = (
+                "ambiguous"
+                if status == "ambiguous"
+                else "rejected_confirmed"
+                if turn_id is None
+                else "accepted"
+            )
+            callbacks.append(
+                lambda: self.execution_effort_result_handler(
+                    session, client_message_id, effort_outcome
+                )
+            )
+        if session.agent_profile is not None and self.execution_turn_result_handler is not None:
+            callbacks.append(
+                lambda: self.execution_turn_result_handler(
+                    session, client_message_id, turn_id, status
+                )
+            )
+        errors: list[Exception] = []
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            exc = errors[0]
             session.start_uncertain = True
             session.stop_required = True
             session.stop_required_reason = "turn_start_persistence_failed"
@@ -911,6 +1174,14 @@ class CodexAppServer:
             raise TurnStartAmbiguousError(
                 "turn outcome could not be persisted and requires reconciliation"
             ) from exc
+
+    def record_execution_turn_terminal(self, thread_id: str, turn_id: str, status: str) -> None:
+        """Persist a terminal role turn before the executor interprets its output."""
+        session = self._owned_session(thread_id)
+        if status not in TERMINAL_TURN_STATES:
+            raise SessionPolicyError("Codex terminal turn status is invalid")
+        if self.execution_turn_terminal_handler is not None and session.agent_profile is not None:
+            self.execution_turn_terminal_handler(session, turn_id, status)
 
     def _assert_session_start_policy(self, session: ManagedSession) -> None:
         if not session.policy_confirmed or not session.delegation_disable_requested:
@@ -1369,6 +1640,168 @@ class CodexAppServer:
             "turn_statuses": turn_statuses,
         }
 
+    async def read_turn(self, thread_id: str, turn_id: str) -> dict[str, Any] | None:
+        """Read one persisted turn with its complete items using the 0.175.0 contract."""
+        self._owned_session(thread_id)
+        if not isinstance(turn_id, str) or not turn_id:
+            raise SessionOwnershipError("turn identity is invalid")
+        cursor: str | None = None
+        for _ in range(20):
+            params: dict[str, Any] = {
+                "threadId": thread_id,
+                "itemsView": "full",
+                "limit": 100,
+                "sortDirection": "desc",
+            }
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await self._request("thread/turns/list", params)
+            if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+                raise CodexUnavailableError("Codex returned an invalid turn history page")
+            for turn in response["data"]:
+                if isinstance(turn, dict) and turn.get("id") == turn_id:
+                    return turn
+            cursor = response.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                return None
+        raise CodexUnavailableError("Codex turn history exceeded the supported page limit")
+
+    async def compact_session(
+        self, thread_id: str, *, source_turn_id: str, effort: str, timeout: float = 30.0
+    ) -> None:
+        """Use the 0.175.0 native compaction request under the ordinary inference gate."""
+        session = self._owned_session(thread_id)
+        self._assert_session_start_policy(session)
+        if (
+            session.agent_profile is None
+            or not session.agent_profile.execution_id
+            or self.execution_compaction_authorizer is None
+            or self.execution_effort_authorizer is None
+            or self.execution_effort_result_handler is None
+            or self.execution_turn_intent_handler is None
+            or self.execution_turn_result_handler is None
+            or self.turn_start_gate is None
+            or self.turn_start_dispatch_guard is None
+        ):
+            raise SessionPolicyError("authorized durable context recovery is unavailable")
+        if effort not in session.agent_profile.allowed_efforts:
+            raise SessionPolicyError("context recovery effort is outside the authorized profile")
+        if not isinstance(source_turn_id, str) or not source_turn_id:
+            raise SessionPolicyError("context recovery has no source turn identity")
+        async with session.turn_lock:
+            if (
+                session.start_uncertain
+                or session.starting_turn
+                or session.active_turn_id is not None
+            ):
+                raise TurnStartAmbiguousError("reconcile role session before context compaction")
+            try:
+                await asyncio.wait_for(self._turn_slots.acquire(), timeout=self.turn_slot_timeout)
+            except TimeoutError as exc:
+                raise SessionPolicyError("context recovery concurrency limit is full") from exc
+            operation_id = str(uuid.uuid4())
+            subscription = self.subscribe_events(thread_id)
+            intent_created = False
+            request_sent = False
+            try:
+                self._assert_session_start_policy(session)
+                self.execution_compaction_authorizer(session, source_turn_id)
+                quota_read = await self._assert_inference_preconditions(session, effort)
+                self._assert_session_start_policy(session)
+                self.execution_effort_authorizer(session, effort, operation_id, None)
+                self.execution_turn_intent_handler(
+                    session, operation_id, effort, operation_kind="compaction"
+                )
+                intent_created = True
+                raw_limits, read_started, read_generation = quota_read
+                self.turn_start_gate(
+                    session,
+                    effort,
+                    raw_limits,
+                    operation_id,
+                    read_started=read_started,
+                    read_generation=read_generation,
+                )
+                self._assert_session_start_policy(session)
+                request_sent = True
+                await self._request(
+                    "thread/compact/start",
+                    {"threadId": thread_id},
+                    timeout=timeout,
+                    before_send=lambda: self.turn_start_dispatch_guard(
+                        session, effort, operation_id
+                    ),
+                )
+                deadline = asyncio.get_running_loop().time() + timeout
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise TimeoutError("native compaction terminal event timed out")
+                    event = await subscription.next_event(timeout=remaining)
+                    params = event.params if isinstance(event.params, dict) else {}
+                    if (
+                        event.method == "thread/compacted"
+                        and params.get("threadId") == thread_id
+                        and params.get("turnId") == source_turn_id
+                    ):
+                        self._notify_turn_start_result(session, operation_id, None, "completed")
+                        return
+                    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+                    if (
+                        event.method == "turn/completed"
+                        and turn.get("id") == source_turn_id
+                        and _contains_context_compaction(turn)
+                    ):
+                        self._notify_turn_start_result(session, operation_id, None, "completed")
+                        return
+            except EventStreamInvalidatedError as exc:
+                await self.reconcile_session(thread_id)
+                try:
+                    turn = await self.read_turn(thread_id, source_turn_id)
+                except Exception:
+                    turn = None
+                if isinstance(turn, dict) and _contains_context_compaction(turn):
+                    self._notify_turn_start_result(session, operation_id, None, "completed")
+                    return
+                if intent_created:
+                    self._notify_turn_start_result(session, operation_id, None, "ambiguous")
+                session.start_uncertain = True
+                session.stop_required = True
+                session.stop_required_reason = "context_compaction_outcome_ambiguous"
+                raise TurnStartAmbiguousError(
+                    "native context compaction outcome remains ambiguous"
+                ) from exc
+            except (JsonRpcTimeoutError, JsonRpcTransportError, TimeoutError) as exc:
+                if intent_created:
+                    self._notify_turn_start_result(session, operation_id, None, "ambiguous")
+                session.start_uncertain = True
+                session.stop_required = True
+                session.stop_required_reason = "context_compaction_outcome_ambiguous"
+                raise TurnStartAmbiguousError(
+                    "native context compaction outcome remains ambiguous"
+                ) from exc
+            except JsonRpcPreSendError:
+                if intent_created:
+                    self._notify_turn_start_result(
+                        session, operation_id, None, "rejected_confirmed"
+                    )
+                raise
+            except JsonRpcError:
+                if intent_created:
+                    self._notify_turn_start_result(
+                        session, operation_id, None, "rejected_confirmed"
+                    )
+                raise
+            except BaseException:
+                if intent_created and not request_sent:
+                    self._notify_turn_start_result(
+                        session, operation_id, None, "rejected_confirmed"
+                    )
+                raise
+            finally:
+                self.unsubscribe_events(subscription)
+                self._turn_slots.release()
+
     async def reconcile_session(self, thread_id: str) -> dict[str, Any]:
         session = self._owned_session(thread_id)
         response = await self._read_thread(thread_id)
@@ -1736,6 +2169,29 @@ class CodexAppServer:
                     session.active_turn_id = None
                 async with session.state_condition:
                     session.state_condition.notify_all()
+                if (
+                    record.terminal_event_seen
+                    and session.agent_profile is not None
+                    and self.execution_turn_result_handler is not None
+                ):
+                    try:
+                        self.execution_turn_result_handler(
+                            session,
+                            record.client_user_message_id,
+                            turn_id,
+                            status,
+                        )
+                    except Exception as exc:
+                        session.stop_required = True
+                        session.stop_required_reason = "turn_terminal_persistence_failed"
+                        self.last_error = "turn_terminal_persistence_failed"
+                        if self.session_violation_handler is not None:
+                            self.session_violation_handler(
+                                session, "turn_terminal_persistence_failed"
+                            )
+                        raise SessionPolicyError(
+                            "terminal turn could not be durably associated"
+                        ) from exc
         if session.awaiting_first_subscriber and session.event_continuity_valid:
             if len(session.pre_subscription_events) >= self.session_queue_size:
                 session.event_continuity_valid = False
@@ -1832,6 +2288,13 @@ def _event_parent_thread_id(event: JsonRpcNotification) -> str | None:
     if isinstance(thread, dict) and isinstance(thread.get("parentThreadId"), str):
         return thread["parentThreadId"]
     return None
+
+
+def _contains_context_compaction(turn: dict[str, Any]) -> bool:
+    items = turn.get("items")
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("type") == "contextCompaction" for item in items
+    )
 
 
 def _verify_session_policy(

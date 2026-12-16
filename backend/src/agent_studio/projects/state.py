@@ -133,6 +133,8 @@ def validate_operations(value: Any) -> dict[str, Any]:
         if not isinstance(item, dict) or frozenset(item) not in {
             frozenset(checkpoint_keys),
             frozenset(checkpoint_keys | {"tree_sha"}),
+            frozenset(checkpoint_keys | {"intent_identity"}),
+            frozenset(checkpoint_keys | {"tree_sha", "intent_identity"}),
         }:
             raise ValueError("invalid checkpoint record")
         _validate_id(item["id"])
@@ -157,14 +159,50 @@ def validate_operations(value: Any) -> dict[str, Any]:
             or not item["message"]
             or len(item["message"]) > 512
             or not re.fullmatch(r"[0-9a-f]{40,64}", str(item["commit_sha"]))
-            or (
-                "tree_sha" in item
-                and not re.fullmatch(r"[0-9a-f]{40,64}", str(item["tree_sha"]))
-            )
+            or ("tree_sha" in item and not re.fullmatch(r"[0-9a-f]{40,64}", str(item["tree_sha"])))
         ):
             raise ValueError("invalid checkpoint contents")
         if len(set(item["files"])) != len(item["files"]):
             raise ValueError("duplicate checkpoint paths")
+        intent = item.get("intent_identity")
+        if intent is not None:
+            intent_keys = {
+                "operation_id",
+                "execution_id",
+                "milestone_id",
+                "project_id",
+                "plan_hash",
+                "preparation_id",
+                "branch",
+                "parent_sha",
+                "tree_sha",
+                "message",
+                "authorization_digest",
+                "files",
+            }
+            if not isinstance(intent, dict) or set(intent) != intent_keys:
+                raise ValueError("checkpoint intent identity is invalid")
+            for key in ("operation_id", "project_id", "preparation_id"):
+                _validate_id(intent[key])
+            for key in ("execution_id", "milestone_id"):
+                if not isinstance(intent[key], str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", intent[key]
+                ):
+                    raise ValueError("checkpoint intent identity label is invalid")
+            if (
+                intent["project_id"] != item["project_id"]
+                or intent["preparation_id"] != item["preparation_id"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(intent["plan_hash"]))
+                or not isinstance(intent["branch"], str)
+                or not intent["branch"]
+                or not re.fullmatch(r"[0-9a-f]{40,64}", str(intent["parent_sha"]))
+                or not re.fullmatch(r"[0-9a-f]{40,64}", str(intent["tree_sha"]))
+                or intent["tree_sha"] != item.get("tree_sha")
+                or intent["message"] != item["message"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(intent["authorization_digest"]))
+                or intent["files"] != item["files"]
+            ):
+                raise ValueError("checkpoint intent identity does not match its commit record")
         _validate_time(item["created_at"])
 
     recovery_ids: set[str] = set()
@@ -218,8 +256,10 @@ def validate_operations(value: Any) -> dict[str, Any]:
             r"[0-9a-f]{40,64}", str(item["result_sha"])
         ):
             raise ValueError("invalid recovery result SHA")
-        if "result_tree_sha" in item and item["result_tree_sha"] is not None and not re.fullmatch(
-            r"[0-9a-f]{40,64}", str(item["result_tree_sha"])
+        if (
+            "result_tree_sha" in item
+            and item["result_tree_sha"] is not None
+            and not re.fullmatch(r"[0-9a-f]{40,64}", str(item["result_tree_sha"]))
         ):
             raise ValueError("invalid recovery result tree SHA")
         _validate_time(item["created_at"])

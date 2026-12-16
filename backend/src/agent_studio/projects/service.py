@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import threading
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -505,12 +506,40 @@ class PreparationService:
         files: list[str],
         message: str,
         authorization_digest: str,
+        intent_identity: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock, self.settings.policy_guard():
             current = self.checkpoint_preview(preparation_id, files, message)
             if not hmac.compare_digest(current["authorization_digest"], authorization_digest):
                 raise PreparationError("Checkpoint state changed after its preview")
             entry, identity = self._managed_worktree(preparation_id)
+            if intent_identity is not None:
+                required = {
+                    "operation_id",
+                    "execution_id",
+                    "milestone_id",
+                    "project_id",
+                    "plan_hash",
+                    "preparation_id",
+                    "branch",
+                    "parent_sha",
+                    "tree_sha",
+                    "message",
+                    "authorization_digest",
+                    "files",
+                }
+                if (
+                    set(intent_identity) != required
+                    or intent_identity["project_id"] != entry["project_id"]
+                    or intent_identity["preparation_id"] != preparation_id
+                    or intent_identity["branch"] != entry["proposal"]["target_branch"]
+                    or intent_identity["parent_sha"] != current["head_sha"]
+                    or intent_identity["tree_sha"] != current["tree_sha"]
+                    or intent_identity["message"] != message
+                    or intent_identity["authorization_digest"] != authorization_digest
+                    or intent_identity["files"] != sorted(files)
+                ):
+                    raise PreparationError("Checkpoint intent identity differs from its preview")
             try:
                 sha = self.git.stage_and_commit(
                     identity.checkout_root,
@@ -542,20 +571,110 @@ class PreparationService:
                 "tree_sha": current["tree_sha"],
                 "created_at": _now(),
             }
-            self.operations.append_checkpoint(checkpoint)
-            entry["worktree_sha"] = sha
-            entry["state"] = "worktree_ready"
-            entry["updated_at"] = _now()
-            self.operations.replace_preparation(entry)
-            self.operations.append_event(
-                new_event(
-                    preparation_id,
-                    "checkpoint.created",
-                    "success",
-                    branch=entry["proposal"]["target_branch"],
-                    sha=sha,
+            if intent_identity is not None:
+                checkpoint["intent_identity"] = deepcopy(intent_identity)
+            try:
+                self.operations.append_checkpoint(checkpoint)
+                entry["worktree_sha"] = sha
+                entry["state"] = "worktree_ready"
+                entry["updated_at"] = _now()
+                self.operations.replace_preparation(entry)
+                self.operations.append_event(
+                    new_event(
+                        preparation_id,
+                        "checkpoint.created",
+                        "success",
+                        branch=entry["proposal"]["target_branch"],
+                        sha=sha,
+                    )
                 )
-            )
+            except Exception as exc:
+                raise PreparationError(
+                    "Checkpoint commit exists but its operation record requires reconciliation"
+                ) from exc
+            return checkpoint
+
+    def reconcile_checkpoint_intent(
+        self,
+        preparation_id: str,
+        intent_identity: dict[str, Any],
+        commit_sha: str,
+    ) -> dict[str, Any]:
+        """Register a checkpoint only when its durable intent identifies the exact Git effect."""
+        with self._lock, self.settings.policy_guard():
+            entry, identity = self._managed_worktree(preparation_id)
+            expected_keys = {
+                "operation_id",
+                "execution_id",
+                "milestone_id",
+                "project_id",
+                "plan_hash",
+                "preparation_id",
+                "branch",
+                "parent_sha",
+                "tree_sha",
+                "message",
+                "authorization_digest",
+                "files",
+            }
+            if (
+                set(intent_identity) != expected_keys
+                or intent_identity["preparation_id"] != preparation_id
+                or intent_identity["project_id"] != entry["project_id"]
+                or intent_identity["plan_hash"] != entry["proposal"]["plan_hash"]
+                or intent_identity["branch"] != entry["proposal"]["target_branch"]
+            ):
+                raise PreparationError("Checkpoint reconciliation identity is not authorized")
+            info = self.git.inspect(identity)
+            if (
+                info["current_branch"] != intent_identity["branch"]
+                or info["head_sha"] != commit_sha
+                or not info["working_tree"]["clean"]
+            ):
+                raise PreparationError("Checkpoint effect is not the exact clean branch head")
+            commit = self.git.commit_identity(identity.checkout_root, commit_sha)
+            if (
+                commit["parents"] != [intent_identity["parent_sha"]]
+                or commit["tree_sha"] != intent_identity["tree_sha"]
+                or commit["message"] != intent_identity["message"]
+                or commit["files"] != intent_identity["files"]
+            ):
+                raise PreparationError("Git commit does not match the persisted checkpoint intent")
+            operations = self.operations.read()
+            existing = [
+                item
+                for item in operations["checkpoints"]
+                if item.get("intent_identity", {}).get("operation_id")
+                == intent_identity["operation_id"]
+            ]
+            if len(existing) > 1:
+                raise PreparationError("Checkpoint operation identity is ambiguous")
+            if existing:
+                if (
+                    existing[0].get("intent_identity") != intent_identity
+                    or existing[0]["commit_sha"] != commit_sha
+                ):
+                    raise PreparationError("Registered checkpoint differs from its intent")
+                checkpoint = existing[0]
+            else:
+                checkpoint = {
+                    "id": str(uuid4()),
+                    "project_id": entry["project_id"],
+                    "preparation_id": preparation_id,
+                    "files": list(intent_identity["files"]),
+                    "message": intent_identity["message"],
+                    "commit_sha": commit_sha,
+                    "tree_sha": intent_identity["tree_sha"],
+                    "intent_identity": deepcopy(intent_identity),
+                    "created_at": _now(),
+                }
+                self.operations.append_checkpoint(checkpoint)
+            if entry["worktree_sha"] != commit_sha:
+                entry["worktree_sha"] = commit_sha
+                entry["state"] = "worktree_ready"
+                entry["last_error"] = None
+                entry["updated_at"] = _now()
+                self.operations.replace_preparation(entry)
             return checkpoint
 
     def push_preview(self, preparation_id: str) -> dict[str, Any]:
@@ -582,9 +701,8 @@ class PreparationService:
                 }
                 operations = self.operations.read()
                 for checkpoint in operations["checkpoints"]:
-                    if (
-                        checkpoint["preparation_id"] == preparation_id
-                        and checkpoint.get("tree_sha")
+                    if checkpoint["preparation_id"] == preparation_id and checkpoint.get(
+                        "tree_sha"
                     ):
                         actual_tree = self.git.tree_sha(
                             identity.checkout_root, checkpoint["commit_sha"]
@@ -693,6 +811,102 @@ class PreparationService:
                 "branch": proposal["target_branch"],
                 "sha": actual,
             }
+
+    def verify_push_intent(self, preparation_id: str, identity_record: dict[str, Any]) -> None:
+        """Revalidate the exact push preview authorization after an ambiguous push."""
+        with self._lock, self.settings.policy_guard():
+            entry, identity = self._managed_worktree(preparation_id)
+            required = {
+                "operation_id",
+                "execution_id",
+                "milestone_id",
+                "project_id",
+                "plan_hash",
+                "preparation_id",
+                "branch",
+                "remote",
+                "remote_urls",
+                "remote_configuration_sha256",
+                "local_sha",
+                "prior_remote_sha",
+                "authorization_digest",
+                "parent_sha",
+                "tree_sha",
+                "message",
+                "files",
+            }
+            proposal = entry["proposal"]
+            if (
+                not isinstance(identity_record, dict)
+                or set(identity_record) != required
+                or identity_record["preparation_id"] != preparation_id
+                or identity_record["project_id"] != entry["project_id"]
+                or identity_record["plan_hash"] != proposal["plan_hash"]
+                or identity_record["branch"] != proposal["target_branch"]
+                or identity_record["remote"] != proposal["remote"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(identity_record["authorization_digest"]))
+            ):
+                raise PreparationError("Push intent identity is not authorized")
+            info = self.git.inspect(identity)
+            if (
+                info["current_branch"] != identity_record["branch"]
+                or info["head_sha"] != identity_record["local_sha"]
+                or not info["working_tree"]["clean"]
+            ):
+                raise PreparationError("Push intent is not the exact clean branch head")
+            remote_config = next(
+                (item for item in info["remotes"] if item.get("name") == identity_record["remote"]),
+                None,
+            )
+            current_urls = (
+                {
+                    "fetch": remote_config["urls"],
+                    "push": remote_config["push_urls"],
+                }
+                if remote_config is not None
+                else None
+            )
+            if (
+                remote_config is None
+                or not remote_config.get("push_compatible")
+                or current_urls != identity_record["remote_urls"]
+                or remote_config.get("configuration_sha256")
+                != identity_record["remote_configuration_sha256"]
+                or current_urls != proposal["remote_urls"]
+                or remote_config.get("configuration_sha256")
+                != proposal["remote_configuration_sha256"]
+            ):
+                raise PreparationError("Push remote identity changed after authorization")
+            commit = self.git.commit_identity(identity.checkout_root, identity_record["local_sha"])
+            if (
+                commit["parents"] != [identity_record["parent_sha"]]
+                or commit["tree_sha"] != identity_record["tree_sha"]
+                or commit["message"] != identity_record["message"]
+                or commit["files"] != identity_record["files"]
+            ):
+                raise PreparationError("Push commit differs from the persisted intent")
+            prior_remote_sha = identity_record["prior_remote_sha"]
+            if prior_remote_sha is not None and (
+                not isinstance(prior_remote_sha, str)
+                or not self.git.is_ancestor(
+                    identity.checkout_root, prior_remote_sha, identity_record["local_sha"]
+                )
+            ):
+                raise PreparationError("Push intent is no longer a safe fast-forward")
+            digest_body = {
+                "preparation_id": preparation_id,
+                "project_id": entry["project_id"],
+                "remote": proposal["remote"],
+                "remote_urls": current_urls,
+                "remote_configuration_sha256": remote_config["configuration_sha256"],
+                "branch": proposal["target_branch"],
+                "local_sha": identity_record["local_sha"],
+                "remote_sha": prior_remote_sha,
+            }
+            if not hmac.compare_digest(
+                _canonical_digest(digest_body), identity_record["authorization_digest"]
+            ):
+                raise PreparationError("Push authorization digest does not match its saved preview")
 
     def recover_new_branch(
         self, preparation_id: str, *, branch: str, source_sha: str

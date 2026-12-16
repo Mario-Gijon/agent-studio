@@ -194,6 +194,7 @@ def create_app(
             preparations=app.state.preparations,
             quotas=quota,
             data_dir=execution_data_dir,
+            codex_server=server,
         )
         app.state.executions = executions
         executions.recover_abandoned()
@@ -203,6 +204,12 @@ def create_app(
         server.turn_start_result_handler = quota.turn_start_result
         server.session_violation_handler = quota.record_session_violation
         server.inference_preflight_failure_handler = quota.preflight_failure
+        server.execution_effort_authorizer = executions.authorize_runtime_effort
+        server.execution_effort_result_handler = executions.settle_runtime_effort
+        server.execution_turn_intent_handler = executions.record_runtime_turn_intent
+        server.execution_turn_result_handler = executions.record_runtime_turn_result
+        server.execution_turn_terminal_handler = executions.record_runtime_turn_terminal
+        server.execution_context_compacted_handler = executions.record_runtime_context_compacted
         try:
             await server.start()
         except CodexUnavailableError:
@@ -394,6 +401,20 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Execution was not found") from exc
+
+    @app.post("/api/v1/executions/{execution_id}/budget-reauthorize")
+    def reauthorize_execution_budget(execution_id: str, request: Request) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.executions.reauthorize_budget(execution_id)
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BudgetPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail="Execution or budget was not found"
+            ) from exc
 
     @app.post("/api/v1/executions/{execution_id}/start", status_code=423)
     def start_execution(execution_id: str, request: Request) -> None:

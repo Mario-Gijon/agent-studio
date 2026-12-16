@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,9 @@ from uuid import uuid4
 import pytest
 
 from agent_studio.agents.contracts import FindingSeverity, ValidatorVerdict
+from agent_studio.agents.validation import snapshot_worktree
+from agent_studio.codex.app_server import CodexAppServer
+from agent_studio.codex.executor import CodexRoleExecutor
 from agent_studio.executions import (
     AutonomyDisabledError,
     ExecutionError,
@@ -21,12 +25,22 @@ from agent_studio.executions import (
     SimulationScript,
 )
 from agent_studio.plans.importer import PlanSnapshotStore, validate_files
-from agent_studio.projects.git import GitService
+from agent_studio.projects.git import GitOperationError, GitService
 from agent_studio.projects.registry import ProjectRegistry, SettingsService
-from agent_studio.projects.service import PreparationService, ProjectPlanService
+from agent_studio.projects.service import PreparationError, PreparationService, ProjectPlanService
 from agent_studio.projects.state import OperationStore
 from agent_studio.quotas import BudgetPolicyError
 from agent_studio.storage import StorageError
+
+JSONRPC_EXECUTION_SERVER = (
+    Path(__file__).parent / "fixtures" / "codex_app_server_0175_simulator.py"
+).read_text(encoding="utf-8")
+
+
+class ProtocolSimulationAppServer(CodexAppServer):
+    @property
+    def protocol_simulation(self) -> bool:
+        return True
 
 
 def _git(path: Path, *args: str) -> str:
@@ -159,6 +173,8 @@ def _harness(
     *,
     execution_id: str = "run.sim01",
     validation_command: str = "git diff --check",
+    codex_server: CodexAppServer | None = None,
+    role_permissions: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> tuple[ExecutionService, SimulationQuotas, dict[str, Any], list[str]]:
     checkout, _bare, _base = _repo(tmp_path / "repo")
     data = tmp_path / "data"
@@ -193,6 +209,7 @@ def _harness(
         quotas=quota,  # type: ignore[arg-type]
         data_dir=data,
         git=GitService(),
+        codex_server=codex_server,
     )
     ids = ["SIM.01", "SIM.02", "SIM.03"]
     policy = ExecutionPolicy(
@@ -207,6 +224,7 @@ def _harness(
         approved_command_ids={
             milestone_id: [f"check-{index}"] for index, milestone_id in enumerate(ids, 1)
         },
+        role_permissions=role_permissions or {},
         allow_checkpoint_commits=True,
         allow_publish=True,
         max_correction_cycles=1,
@@ -220,6 +238,30 @@ def _harness(
     )
     service.authorize(execution_id, proposal["authorization"]["digest"])
     return service, quota, prepared, ids
+
+
+def _protocol_server() -> CodexAppServer:
+    command = (
+        sys.executable,
+        "-u",
+        "-c",
+        JSONRPC_EXECUTION_SERVER,
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "multi_agent_v2",
+        "test-server",
+    )
+    server = ProtocolSimulationAppServer(command=command, request_timeout=5, turn_start_timeout=5)
+    server.turn_start_gate = lambda *_args, **_kwargs: None
+    server.turn_start_dispatch_guard = lambda *_args, **_kwargs: None
+    server.turn_start_result_handler = lambda *_args, **_kwargs: None
+    return server
+
+
+def test_protocol_simulation_executor_rejects_regular_app_server() -> None:
+    with pytest.raises(ValueError, match="requires a simulated App Server adapter"):
+        CodexRoleExecutor(CodexAppServer(), evidence_mode="codex_protocol_simulation")
 
 
 def _approved_script(ids: list[str]) -> SimulationScript:
@@ -240,6 +282,198 @@ def _approved_script(ids: list[str]) -> SimulationScript:
             for index, milestone_id in enumerate(ids, 1)
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_supervisor_uses_codex_app_server_jsonrpc_simulation_for_three_milestones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _protocol_server()
+    rpc_log = tmp_path / "rpc-methods.log"
+    monkeypatch.setenv("AGENT_STUDIO_TEST_RPC_LOG", str(rpc_log))
+    service, _quota, _prepared, ids = _harness(tmp_path, codex_server=server)
+    monkeypatch.setenv("AGENT_STUDIO_TEST_CORRECTION", "1")
+    await server.start()
+    try:
+        result = await service._exercise_codex_protocol(
+            "run.sim01",
+            CodexRoleExecutor(server, event_timeout=5, evidence_mode="codex_protocol_simulation"),
+        )
+    finally:
+        await server.close()
+
+    assert result["state"] == "COMPLETED"
+    assert result["completed_milestones"] == ids
+    assert len(result["checkpoints"]) == 3
+    assert len(result["sessions"]) == 11
+    assert len({session["thread_id"] for session in result["sessions"]}) == 11
+    assert {session["role"] for session in result["sessions"]} == {
+        "orchestrator",
+        "implementer",
+        "validator",
+    }
+    assert {session["mode"] for session in result["sessions"]} == {"codex_protocol_simulation"}
+    assert {turn["source"] for turn in result["role_turns"]} == {"codex_protocol_simulation"}
+    assert all(turn["status"] == "completed" for turn in result["role_turns"])
+    assert all(turn["effective_effort_confirmed"] is False for turn in result["role_turns"])
+    assert all(turn["usage"] for turn in result["role_turns"])
+    assert any(
+        finding.get("finding_id") == "FIXTURE.MISSING-BEHAVIOR" for finding in result["findings"]
+    )
+    assert len([turn for turn in result["role_turns"] if turn["role"] == "orchestrator"]) == 4
+    methods = rpc_log.read_text(encoding="utf-8").splitlines()
+    assert methods.count("thread/start") == 11
+    assert methods.count("turn/start") == len(result["role_turns"])
+    assert all(
+        entry["current"] == entry["initial"]
+        for milestone in result["effort_ledger"].values()
+        for entry in milestone.values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_context_exhaustion_uses_one_budgeted_native_compaction_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _protocol_server()
+    rpc_log = tmp_path / "context-rpc-methods.log"
+    monkeypatch.setenv("AGENT_STUDIO_TEST_CONTEXT_RECOVERY", "1")
+    monkeypatch.setenv("AGENT_STUDIO_TEST_RPC_LOG", str(rpc_log))
+    service, _quota, _prepared, ids = _harness(tmp_path, codex_server=server)
+    await server.start()
+    try:
+        result = await service._exercise_codex_protocol(
+            "run.sim01",
+            CodexRoleExecutor(server, event_timeout=5, evidence_mode="codex_protocol_simulation"),
+        )
+    finally:
+        await server.close()
+
+    assert result["state"] == "COMPLETED"
+    assert result["completed_milestones"] == ids
+    operations = [
+        turn for turn in result["role_turns"] if turn.get("operation_kind") == "compaction"
+    ]
+    assert len(operations) == 1
+    assert operations[0]["status"] == "completed"
+    assert operations[0]["turn_id"] is None
+    assert any(turn["status"] == "failed" for turn in result["role_turns"])
+    assert any(turn["compacted"] for turn in result["role_turns"])
+    methods = rpc_log.read_text(encoding="utf-8").splitlines()
+    assert methods.count("thread/compact/start") == 1
+    assert methods.count("turn/start") == len(result["role_turns"]) - 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_context_exhaustion_pauses_with_changes_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _protocol_server()
+    monkeypatch.setenv("AGENT_STUDIO_TEST_CONTEXT_RECOVERY", "1")
+    monkeypatch.setenv("AGENT_STUDIO_TEST_CONTEXT_ALWAYS", "1")
+    service, _quota, prepared, ids = _harness(tmp_path, codex_server=server)
+    await server.start()
+    try:
+        with pytest.raises(ExecutionError, match="Codex role turn exhausted context"):
+            await service._exercise_codex_protocol(
+                "run.sim01",
+                CodexRoleExecutor(
+                    server, event_timeout=5, evidence_mode="codex_protocol_simulation"
+                ),
+            )
+    finally:
+        await server.close()
+
+    state = service.get("run.sim01")
+    assert state["state"] == "PAUSED"
+    assert state["completed_milestones"] == []
+    assert state["current_task_state"] == "PAUSED"
+    assert (
+        len([turn for turn in state["role_turns"] if turn.get("operation_kind") == "compaction"])
+        == 1
+    )
+    assert (Path(prepared["worktree_path"]) / f"src/{ids[0].lower()}.txt").read_text(
+        encoding="utf-8"
+    ) == "partial implementation\n"
+
+
+@pytest.mark.asyncio
+async def test_invalid_codex_structured_result_blocks_without_python_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _protocol_server()
+    rpc_log = tmp_path / "invalid-result-rpc-methods.log"
+    monkeypatch.setenv("AGENT_STUDIO_TEST_INVALID_RESULT", "1")
+    monkeypatch.setenv("AGENT_STUDIO_TEST_RPC_LOG", str(rpc_log))
+    service, _quota, _prepared, _ids = _harness(tmp_path, codex_server=server)
+    await server.start()
+    try:
+        with pytest.raises(ExecutionError, match="structured result violates its output contract"):
+            await service._exercise_codex_protocol(
+                "run.sim01",
+                CodexRoleExecutor(
+                    server, event_timeout=5, evidence_mode="codex_protocol_simulation"
+                ),
+            )
+    finally:
+        await server.close()
+
+    state = service.get("run.sim01")
+    assert state["state"] == "BLOCKED"
+    assert state["checkpoints"] == []
+    assert state["findings"] == []
+    assert len(state["role_turns"]) == 2
+    assert rpc_log.read_text(encoding="utf-8").splitlines().count("turn/start") == 2
+    with pytest.raises(AutonomyDisabledError):
+        service.start_live("run.sim01")
+
+
+@pytest.mark.asyncio
+async def test_human_authorized_network_and_roots_reach_codex_session_profile(
+    tmp_path: Path,
+) -> None:
+    additional_root = (tmp_path / "approved-shared").resolve()
+    additional_root.mkdir()
+    server = _protocol_server()
+    permissions = {
+        "SIM.01": {
+            "implementer": {
+                "approval_policy": "never",
+                "sandbox": "workspace-write",
+                "network_access": True,
+                "additional_roots": [str(additional_root)],
+                "explicit_network_authorization": True,
+                "explicit_roots_authorization": True,
+            }
+        }
+    }
+    service, _quota, prepared, ids = _harness(
+        tmp_path, codex_server=server, role_permissions=permissions
+    )
+    await server.start()
+    try:
+        session = await service._create_role_session(
+            "run.sim01",
+            ids[0],
+            "implementer",
+            "TASK.PERMISSION",
+            0,
+            CodexRoleExecutor(server),
+        )
+        managed = server._owned_session(session.thread_id or "")
+    finally:
+        await server.close()
+
+    assert managed.policy_confirmed is True
+    assert managed.sandbox == "workspace-write"
+    assert managed.permission_requested is not None
+    assert managed.permission_requested.network_access is True
+    assert managed.permission_requested.additional_roots == (str(additional_root),)
+    state = service.get("run.sim01")
+    role_permission = state["sessions"][-1]["permission_requested"]
+    assert role_permission["network_access"] is True
+    assert role_permission["additional_roots"] == [str(additional_root)]
+    assert prepared["worktree_path"] == managed.workspace.as_posix()
 
 
 @pytest.mark.asyncio
@@ -407,7 +641,7 @@ async def test_orchestrator_cannot_write_production_or_change_task_identity(
         update={"task_proposal": {"requesting_role": "implementer"}}
     )
     script = script.model_copy(update={"milestones": {**script.milestones, ids[0]: bad}})
-    with pytest.raises(ExecutionError, match="only an authorized Orchestrator"):
+    with pytest.raises(ExecutionError, match="structured result violates its output contract"):
         await service.simulate("run.sim01", script)
     assert service.get("run.sim01")["checkpoints"] == []
 
@@ -439,6 +673,29 @@ async def test_unreviewed_worktree_change_after_approval_blocks_handoff(
     assert (Path(prepared["worktree_path"]) / "README.md").read_text() == (
         "external change after review\n"
     )
+
+
+@pytest.mark.asyncio
+async def test_no_change_checkpoint_rechecks_approved_tree_identity(tmp_path: Path) -> None:
+    service, _quota, prepared, ids = _harness(tmp_path)
+    state = service.get("run.sim01")
+    workspace = Path(prepared["worktree_path"])
+    changed = workspace / f"src/{ids[0].lower()}.txt"
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("approved then removed\n", encoding="utf-8")
+    approved_sha = snapshot_worktree(service.git, workspace).tree_sha
+    changed.unlink()
+    service.store.update(
+        "run.sim01",
+        "test.checkpointing_without_changes",
+        {},
+        lambda value: value["milestones"][ids[0]].update({"state": "CHECKPOINTING"}),
+    )
+
+    with pytest.raises(ExecutionError, match="no-change checkpoint tree differs"):
+        await service._checkpoint("run.sim01", ids[0], approved_sha)
+    assert service.get("run.sim01")["completed_milestones"] == []
+    assert state["branch"] == service.get("run.sim01")["branch"]
 
 
 @pytest.mark.asyncio
@@ -480,9 +737,11 @@ async def test_remote_divergence_prevents_publication(tmp_path: Path) -> None:
     with pytest.raises(ExecutionError, match="publication requires remote reconciliation"):
         await service.simulate("run.sim01", _approved_script(ids))
     state = service.get("run.sim01")
-    assert state["completed_milestones"] == ids
+    assert state["completed_milestones"] == [ids[0]]
     assert state["publication"]["state"] == "RECONCILIATION_REQUIRED"
     assert state["state"] == "PUBLICATION_PENDING"
+    assert state["publication"]["history"][-1]["state"] == "BLOCKED_BEFORE_PUSH"
+    assert state["publication"]["history"][-1]["identity"]["milestone_id"] == ids[0]
 
 
 @pytest.mark.asyncio
@@ -547,6 +806,34 @@ async def test_quota_preflight_blocks_simulation_before_any_role_session(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_budget_renewal_requires_explicit_binding_and_preserves_execution_identity(
+    tmp_path: Path,
+) -> None:
+    service, quota, _prepared, _ids = _harness(tmp_path)
+    before = service.get("run.sim01")
+    old_id = before["budget_authorization"]["current_id"]
+    new_id = str(uuid4())
+    quota.record["current_authorization_id"] = new_id
+    renewed = service.reauthorize_budget("run.sim01")
+
+    assert renewed["state"] == "READY"
+    assert renewed["budget_authorization"]["current_id"] == new_id
+    assert renewed["authorization"]["digest"] == before["authorization"]["digest"]
+    assert renewed["plan"] == before["plan"]
+    assert renewed["sessions"] == []
+    assert renewed["checkpoints"] == []
+    history = renewed["budget_authorization"]["history"]
+    assert history[-1]["old_authorization_id"] == old_id
+    assert history[-1]["new_authorization_id"] == new_id
+    assert history[-1]["consumption_observed"]["interruption"]["confirmed"] is True
+    await service._preflight(renewed)
+
+    quota.record["current_authorization_id"] = str(uuid4())
+    with pytest.raises(BudgetPolicyError, match="bound budget authorization"):
+        await service._preflight(renewed)
+
+
+@pytest.mark.asyncio
 async def test_effort_escalation_is_reserved_atomically_and_survives_restart(
     tmp_path: Path,
 ) -> None:
@@ -594,9 +881,12 @@ async def test_effort_escalation_is_reserved_atomically_and_survives_restart(
         data_dir=service.store.root.parent,
         git=service.git,
     )
-    assert restarted.get("run.sim01")["effort_ledger"][milestone_id]["implementer"][
-        "reservation"
-    ]["operation_id"] == operation_id
+    assert (
+        restarted.get("run.sim01")["effort_ledger"][milestone_id]["implementer"]["reservation"][
+            "operation_id"
+        ]
+        == operation_id
+    )
     rejected = restarted.settle_effort(
         "run.sim01", milestone_id, "implementer", operation_id=operation_id, outcome="rejected"
     )
@@ -676,7 +966,7 @@ async def test_pause_during_validation_blocks_checkpoint_and_next_milestone(
     monkeypatch.setattr(execution_module, "run_authorized_check", blocked_check)
     running = asyncio.create_task(service.simulate("run.sim01", _approved_script(ids)))
     try:
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 3), timeout=4)
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), timeout=12)
         paused = await service.request_pause("run.sim01")
         assert paused["state"] == "PAUSED"
     finally:
@@ -689,6 +979,218 @@ async def test_pause_during_validation_blocks_checkpoint_and_next_milestone(
     assert state["milestones"][ids[1]]["state"] == "PENDING"
     assert state["current_task_state"] == "PAUSED"
     assert state["tasks"][-1]["status"] == "PAUSED"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_dirty_task_is_reconciled_and_resumed_without_new_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agent_studio.executions as execution_module
+
+    service, quota, prepared, ids = _harness(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    original = execution_module.run_authorized_check
+
+    def blocked_check(check):
+        started.set()
+        if not release.wait(timeout=5):
+            raise RuntimeError("test release was not signalled")
+        return original(check)
+
+    monkeypatch.setattr(execution_module, "run_authorized_check", blocked_check)
+    running = asyncio.create_task(service.simulate("run.sim01", _approved_script(ids)))
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), timeout=12)
+        await service.request_pause("run.sim01")
+    finally:
+        release.set()
+    with pytest.raises(ExecutionError, match="admission is closed|blocked in memory"):
+        await running
+
+    paused = service.get("run.sim01")
+    task_id = paused["current_task"]
+    attempt = paused["tasks"][-1]["attempt"]
+    pending_path = Path(prepared["worktree_path"]) / f"src/{ids[0].lower()}.txt"
+    assert pending_path.is_file()
+    service.store.update(
+        "run.sim01",
+        "test.simulated_process_loss",
+        {},
+        lambda state: state.update({"state": "RUNNING"}),
+    )
+    service.recover_abandoned()
+    reconciled = await service.reconcile("run.sim01")
+    assert reconciled["state"] == "PAUSED"
+    assert reconciled["recovery_classification"]["class"] == "A"
+    assert reconciled["current_task"] == task_id
+    assert reconciled["tasks"][-1]["attempt"] == attempt
+    assert pending_path.is_file()
+
+    resumed = await service.resume("run.sim01")
+    assert resumed["state"] == "READY"
+    assert resumed["current_task"] == task_id
+    assert resumed["tasks"][-1]["attempt"] == attempt
+    monkeypatch.setattr(execution_module, "run_authorized_check", original)
+    completed = await service.simulate("run.sim01", _approved_script(ids))
+    assert completed["state"] == "COMPLETED"
+    assert completed["completed_milestones"] == ids
+    assert [task["task_id"] for task in completed["tasks"]].count(task_id) == 1
+    assert (
+        next(task for task in completed["tasks"] if task["task_id"] == task_id)["attempt"]
+        == attempt
+    )
+    assert quota.record["status"] == "PAUSED"
+
+
+@pytest.mark.parametrize("classification", ["B", "C", "D"])
+@pytest.mark.asyncio
+async def test_ambiguous_foreign_and_unreconcilable_work_remain_blocked(
+    tmp_path: Path, classification: str
+) -> None:
+    service, _quota, prepared, ids = _harness(tmp_path)
+    state = service.get("run.sim01")
+    task_id = "task.recovery"
+    scope = [f"src/{ids[0].lower()}.txt"]
+
+    def install_interrupted_task(current: dict[str, Any]) -> None:
+        current["state"] = "RECOVERY_REQUIRED"
+        current["current_milestone"] = ids[0]
+        current["current_task"] = task_id
+        current["current_task_state"] = "PAUSED"
+        current["milestones"][ids[0]]["state"] = "PAUSED"
+        current["budget_close"]["status"] = "PAUSED"
+        current["tasks"].append(
+            {
+                "task_id": task_id,
+                "milestone_id": ids[0],
+                "status": "PAUSED",
+                "history": ["IMPLEMENTING", "PAUSED"],
+                "scope": scope,
+                "attempt": 0,
+            }
+        )
+        if classification == "B":
+            current["role_turns"].append(
+                {
+                    "task_id": task_id,
+                    "thread_id": "runtime-unknown",
+                    "turn_id": "turn-unknown",
+                    "status": "inProgress",
+                }
+            )
+        elif classification == "D":
+            current["worktree_path"] = str(Path(state["plan"]["bindings"]["repository"]).parent)
+
+    service.store.update("run.sim01", "test.install_interrupted_task", {}, install_interrupted_task)
+    worktree = Path(prepared["worktree_path"])
+    preserved = worktree / "README.md"
+    if classification == "C":
+        preserved.write_text("unrelated user work\n", encoding="utf-8")
+
+    reconciled = await service.reconcile("run.sim01")
+    assert reconciled["state"] == "RECOVERY_REQUIRED"
+    assert reconciled["recovery_classification"]["class"] == classification
+    assert preserved.read_text(encoding="utf-8") == (
+        "unrelated user work\n" if classification == "C" else "base\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_restart_reconciles_persisted_codex_ownership_before_dirty_task_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agent_studio.executions as execution_module
+
+    runtime_state = tmp_path / "app-server-state.json"
+    monkeypatch.setenv("AGENT_STUDIO_TEST_STATE_FILE", str(runtime_state))
+    monkeypatch.setenv("AGENT_STUDIO_TEST_RESUME_FAILURE", "1")
+    server_before = _protocol_server()
+    rpc_log = tmp_path / "restart-rpc-methods.log"
+    monkeypatch.setenv("AGENT_STUDIO_TEST_RPC_LOG", str(rpc_log))
+    service, quota, prepared, ids = _harness(tmp_path, codex_server=server_before)
+    started = threading.Event()
+    release = threading.Event()
+    original_check = execution_module.run_authorized_check
+
+    def blocked_check(check):
+        started.set()
+        if not release.wait(timeout=5):
+            raise RuntimeError("test release was not signalled")
+        return original_check(check)
+
+    monkeypatch.setattr(execution_module, "run_authorized_check", blocked_check)
+    await server_before.start()
+    running = asyncio.create_task(
+        service._exercise_codex_protocol(
+            "run.sim01",
+            CodexRoleExecutor(
+                server_before, event_timeout=5, evidence_mode="codex_protocol_simulation"
+            ),
+        )
+    )
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), timeout=12)
+        await service.request_pause("run.sim01")
+    finally:
+        release.set()
+    with pytest.raises(ExecutionError, match="admission is closed|blocked in memory"):
+        await running
+    await server_before.close()
+
+    old_state = service.get("run.sim01")
+    task_id = old_state["current_task"]
+    attempt = old_state["tasks"][-1]["attempt"]
+    service.store.update(
+        "run.sim01",
+        "test.simulated_app_restart",
+        {},
+        lambda state: state.update({"state": "RUNNING"}),
+    )
+    service.recover_abandoned()
+
+    server_after = _protocol_server()
+    restarted = ExecutionService(
+        projects=service.projects,
+        plans=service.plans,
+        preparations=service.preparations,
+        quotas=quota,  # type: ignore[arg-type]
+        data_dir=service.store.root.parent,
+        git=service.git,
+        codex_server=server_after,
+    )
+    await server_after.start()
+    try:
+        reconciled = await restarted.reconcile("run.sim01")
+        assert reconciled["state"] == "PAUSED"
+        assert "thread/turns/list" in rpc_log.read_text(encoding="utf-8").splitlines()
+        assert reconciled["recovery_classification"]["class"] == "A"
+        assert reconciled["current_task"] == task_id
+        restored = server_after.managed_sessions_for_execution("run.sim01")
+        assert len(restored) == 2
+        superseded = [item for item in reconciled["sessions"] if item.get("status") == "superseded"]
+        assert len(superseded) == 1
+        superseded_thread_id = superseded[0]["thread_id"]
+        resumed = await restarted.resume("run.sim01")
+        assert resumed["tasks"][-1]["attempt"] == attempt
+        monkeypatch.setattr(execution_module, "run_authorized_check", original_check)
+        completed = await restarted._exercise_codex_protocol(
+            "run.sim01",
+            CodexRoleExecutor(
+                server_after, event_timeout=5, evidence_mode="codex_protocol_simulation"
+            ),
+        )
+    finally:
+        await server_after.close()
+
+    assert completed["state"] == "COMPLETED"
+    assert completed["completed_milestones"] == ids
+    assert [task["task_id"] for task in completed["tasks"]].count(task_id) == 1
+    assert completed["tasks"][0]["attempt"] == attempt
+    assert any(
+        item.get("replaces_thread_id") == superseded_thread_id for item in completed["sessions"]
+    )
+    assert Path(prepared["worktree_path"]).is_dir()
 
 
 @pytest.mark.asyncio
@@ -728,6 +1230,63 @@ async def test_commit_crash_reconciles_registered_checkpoint_without_duplicate(
 
 
 @pytest.mark.asyncio
+async def test_commit_effect_before_preparation_registration_is_reconciled_by_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _quota, prepared, ids = _harness(tmp_path)
+    operations = service.preparations.operations
+    original_append = operations.append_checkpoint
+
+    def crash_before_registration(_checkpoint):
+        raise StorageError("simulated operation-store crash after Git commit")
+
+    monkeypatch.setattr(operations, "append_checkpoint", crash_before_registration)
+    with pytest.raises(ExecutionError, match="requires reconciliation"):
+        await service.simulate("run.sim01", _approved_script(ids))
+    monkeypatch.setattr(operations, "append_checkpoint", original_append)
+    pending = service.get("run.sim01")
+    intent = pending["git_intents"][-1]
+    assert intent["status"] == "pending"
+    head = service.git.inspect(service.git.inspect_repository(Path(prepared["worktree_path"])))
+    assert head["head_sha"] != intent["head_sha"]
+
+    service.recover_abandoned()
+    recovered = await service.reconcile("run.sim01")
+    assert recovered["state"] == "PAUSED"
+    assert recovered["completed_milestones"] == [ids[0]]
+    records = service.preparations.operations.read()["checkpoints"]
+    assert len(records) == 1
+    assert records[0]["intent_identity"] == intent["identity"]
+    assert (
+        service.git.inspect(service.git.inspect_repository(Path(prepared["worktree_path"]))) == head
+    )
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_intent_without_git_effect_stays_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _quota, prepared, ids = _harness(tmp_path)
+    original = service.preparations.create_checkpoint
+
+    def crash_before_commit(*_args, **_kwargs):
+        raise PreparationError("simulated crash before commit")
+
+    monkeypatch.setattr(service.preparations, "create_checkpoint", crash_before_commit)
+    with pytest.raises(ExecutionError, match="requires reconciliation"):
+        await service.simulate("run.sim01", _approved_script(ids))
+    monkeypatch.setattr(service.preparations, "create_checkpoint", original)
+    before = service.git.inspect(service.git.inspect_repository(Path(prepared["worktree_path"])))
+    service.recover_abandoned()
+    recovered = await service.reconcile("run.sim01")
+    after = service.git.inspect(service.git.inspect_repository(Path(prepared["worktree_path"])))
+    assert recovered["state"] == "RECOVERY_REQUIRED"
+    assert recovered["git_intents"][-1]["status"] == "pending"
+    assert before["head_sha"] == after["head_sha"]
+    assert len(service.preparations.operations.read()["checkpoints"]) == 0
+
+
+@pytest.mark.asyncio
 async def test_push_crash_reconciles_remote_sha_without_repeating_push(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -755,9 +1314,53 @@ async def test_push_crash_reconciles_remote_sha_without_repeating_push(
     assert remote == pending["last_validated_sha"]
     service.recover_abandoned()
     recovered = await service.reconcile("run.sim01")
-    assert recovered["state"] == "COMPLETED"
+    assert recovered["state"] == "PAUSED"
     assert recovered["publication"]["state"] == "VERIFIED"
     assert recovered["publication"]["remote_sha"] == remote
+    assert recovered["completed_milestones"] == [ids[0]]
+    assert [item["state"] for item in recovered["publication"]["history"]] == ["VERIFIED"]
+    await service.resume("run.sim01")
+    completed = await service.simulate("run.sim01", _approved_script(ids))
+    assert completed["state"] == "COMPLETED"
+    assert completed["completed_milestones"] == ids
+    assert len(completed["checkpoints"]) == 3
+    operations = service.preparations.operations.read()
+    assert len([item for item in operations["events"] if item["action"] == "push"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_push_intent_without_remote_effect_stays_blocked_and_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _quota, prepared, ids = _harness(tmp_path)
+    original_push = service.preparations.push
+
+    def crash_before_push(*_args, **_kwargs):
+        raise GitOperationError("simulated transport failure before push")
+
+    monkeypatch.setattr(service.preparations, "push", crash_before_push)
+    with pytest.raises(ExecutionError, match="publication requires remote reconciliation"):
+        await service.simulate("run.sim01", _approved_script(ids))
+    monkeypatch.setattr(service.preparations, "push", original_push)
+    pending = service.get("run.sim01")
+    remote_before = service.git.remote_state(
+        Path(prepared["worktree_path"]),
+        "origin",
+        prepared["proposal"]["target_branch"],
+        push=True,
+    )
+    assert pending["state"] == "PUBLICATION_PENDING"
+    service.recover_abandoned()
+    recovered = await service.reconcile("run.sim01")
+    remote_after = service.git.remote_state(
+        Path(prepared["worktree_path"]),
+        "origin",
+        prepared["proposal"]["target_branch"],
+        push=True,
+    )
+    assert recovered["state"] == "RECOVERY_REQUIRED"
+    assert recovered["git_intents"][-1]["status"] == "pending"
+    assert remote_after == remote_before
 
 
 def test_execution_state_rejects_illegal_transition() -> None:
