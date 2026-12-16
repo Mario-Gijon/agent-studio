@@ -57,6 +57,16 @@ def test_ui_read_contracts_and_websocket_origin_token_protection(
         assert catalog.status_code == 200
         assert len(catalog.json()["skills"]) == 13
         assert set(catalog.json()["roles"]) == {"orchestrator", "implementer", "validator"}
+        instructions = client.get(
+            "/api/v1/agents/catalog/roles/implementer/instructions"
+        )
+        assert instructions.status_code == 200
+        assert "Implementer" in instructions.json()["content"]
+        skill = client.get("/api/v1/agents/catalog/skills/browser-testing")
+        assert skill.status_code == 200
+        assert skill.json()["sha256"]
+        assert "Playwright" in skill.json()["content"]
+        assert client.get("/api/v1/agents/catalog/skills/../../README.md").status_code == 404
 
         settings = client.get("/api/v1/settings").json()
         assert settings["config_directory"].endswith("agent-studio")

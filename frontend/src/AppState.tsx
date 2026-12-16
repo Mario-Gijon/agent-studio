@@ -25,6 +25,8 @@ export type AppData = {
   tokenReady: boolean;
   lastRefreshAt: string | null;
   refresh: () => Promise<void>;
+  refreshQuota: () => Promise<void>;
+  refreshExecutions: () => Promise<void>;
   navigate: (path: string) => void;
   notify: (message: string, tone?: "success" | "error" | "info") => void;
 };

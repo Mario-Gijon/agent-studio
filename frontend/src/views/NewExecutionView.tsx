@@ -11,8 +11,11 @@ import {
   authorizeExecution,
   authorizePreparation,
   createPreparationWorktree,
+  fetchBudget,
+  fetchExecution,
   fetchPlanDetails,
   fetchPlans,
+  fetchPreparation,
   fetchProjectReview,
   proposeBudget,
   proposeExecution,
@@ -48,12 +51,13 @@ const blankBudget: BudgetInput = { mode: "additional", points: "10", margin: "3"
 export function NewExecutionView({ projectId }: { projectId?: string }) {
   const app = useAppState();
   const query = new URLSearchParams(window.location.hash.split("?", 2)[1] ?? "");
-  const [selectedProjectId, setSelectedProjectId] = useState(projectId ?? query.get("project") ?? "");
+  const initialProjectId = projectId ?? query.get("project") ?? "";
+  const [selectedProjectId, setSelectedProjectId] = useState(initialProjectId);
   const [selectedPlanId, setSelectedPlanId] = useState(query.get("plan") ?? "");
   const [review, setReview] = useState<GitReview | null>(null);
   const [plans, setPlans] = useState<PlanSummary[]>([]);
   const [plan, setPlan] = useState<PlanDetails | null>(null);
-  const [loadingProject, setLoadingProject] = useState(false);
+  const [loadingProject, setLoadingProject] = useState(Boolean(initialProjectId));
   const [loadingError, setLoadingError] = useState("");
   const [baseRef, setBaseRef] = useState("");
   const [targetBranch, setTargetBranch] = useState("");
@@ -79,6 +83,9 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
   const [preparing, setPreparing] = useState(false);
   const [authorizing, setAuthorizing] = useState(false);
   const [partialAuthorization, setPartialAuthorization] = useState(false);
+  const [reviewedPolicy, setReviewedPolicy] = useState<ExecutionPolicy | null>(null);
+  const [reviewedSnapshot, setReviewedSnapshot] = useState("");
+  const [partialState, setPartialState] = useState<Record<string, string> | null>(null);
 
   const project = useMemo(() => app.projects.find((item) => item.id === selectedProjectId) ?? null, [app.projects, selectedProjectId]);
   const protectedBranches = new Set((app.settings?.protected_branches ?? ["main", "master"]).map((item) => item.toLowerCase()));
@@ -87,20 +94,15 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
 
   useEffect(() => {
     let active = true;
-    if (!selectedProjectId) {
-      setReview(null);
-      setPlans([]);
-      setPlan(null);
-      return;
-    }
-    setLoadingProject(true);
-    setLoadingError("");
+    if (!selectedProjectId) return;
     Promise.all([fetchProjectReview(selectedProjectId), fetchPlans(selectedProjectId)])
       .then(([nextReview, nextPlans]) => {
         if (!active) return;
         setReview(nextReview);
         setPlans(nextPlans.plans);
-        if (!nextPlans.plans.some((item) => item.id === selectedPlanId)) setSelectedPlanId(nextPlans.plans[0]?.id ?? "");
+        setSelectedPlanId((current) => nextPlans.plans.some((item) => item.id === current)
+          ? current
+          : nextPlans.plans[0]?.id ?? "");
         setBaseRef(nextReview.git.current_branch ?? nextReview.git.local_branches.find((item) => item !== "main" && item !== "master") ?? "main");
         setRemote(nextReview.git.remotes.find((item) => item.push_compatible)?.name ?? "");
       })
@@ -111,25 +113,26 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
 
   useEffect(() => {
     let active = true;
-    if (!selectedProjectId || !selectedPlanId) { setPlan(null); return; }
+    if (!selectedProjectId || !selectedPlanId) return;
     fetchPlanDetails(selectedProjectId, selectedPlanId)
-      .then((value) => { if (active) setPlan(value); })
+      .then((value) => {
+        if (!active) return;
+        setPlan(value);
+        const nextScopes: Record<string, ScopeInput> = {};
+        const nextCommands: Record<string, string[]> = {};
+        for (const milestone of value.manifest.milestones) {
+          nextScopes[milestone.id] = { implementer: "", deliverables: "", evidence: "" };
+          nextCommands[milestone.id] = (milestone.validation?.commands ?? [])
+            .filter((item) => item.required)
+            .map((item) => item.id);
+        }
+        setScopes(nextScopes);
+        setCommandSelections(nextCommands);
+        setMaxCorrections(value.manifest.defaults.max_correction_cycles ?? 1);
+      })
       .catch((error: unknown) => { if (active) { setPlan(null); setLoadingError(error instanceof Error ? error.message : "No se pudo validar el plan."); } });
     return () => { active = false; };
   }, [selectedProjectId, selectedPlanId]);
-
-  useEffect(() => {
-    if (!plan) return;
-    const nextScopes: Record<string, ScopeInput> = {};
-    const nextCommands: Record<string, string[]> = {};
-    for (const milestone of plan.manifest.milestones) {
-      nextScopes[milestone.id] = scopes[milestone.id] ?? { implementer: "", deliverables: "", evidence: "" };
-      nextCommands[milestone.id] = commandSelections[milestone.id] ?? (milestone.validation?.commands ?? []).filter((item) => item.required).map((item) => item.id);
-    }
-    setScopes(nextScopes);
-    setCommandSelections(nextCommands);
-    setMaxCorrections(plan.manifest.defaults.max_correction_cycles ?? 1);
-  }, [plan?.snapshot.id]);
 
   const scopeErrors = useMemo(() => validateScopes(plan, scopes), [plan, scopes]);
   const budgetErrors = useMemo(() => validateBudget(fiveHours, "cinco horas").concat(validateBudget(weekly, "semanal")), [fiveHours, weekly]);
@@ -180,12 +183,25 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
     };
   };
 
+  const reviewFingerprint = (policy: ExecutionPolicy, prep: Preparation, budget: BudgetProposal) => JSON.stringify({
+    project_id: project?.id,
+    project_name: project?.name,
+    implementation_id: plan?.manifest.implementation.id,
+    plan_hash: plan?.snapshot.plan_hash,
+    configuration: { baseRef, targetBranch, branchMode, remote, scopes, commandSelections, roleInputs, fiveHours, weekly, allowCheckpoint, allowPublish, maxCorrections },
+    policy,
+    preparation: { id: prep.preparation_id, digest: prep.authorization_digest, base_ref: prep.base_ref, base_sha: prep.base_sha, target_branch: prep.target_branch, remote: prep.remote, worktree_path: prep.worktree_path },
+    budget: { proposal_id: budget.proposal_id, digest: budget.digest, quota_snapshot_at: budget.quota_snapshot_at, windows: budget.windows },
+  });
+
   const prepareProposal = async () => {
     if (!project || !plan || !review || !canPropose) return;
     setPreparing(true);
     setProposalError("");
     setPartialAuthorization(false);
+    setPartialState(null);
     try {
+      const policy = makePolicy();
       const nextExecutionId = `exec-${crypto.randomUUID()}`;
       const [prep, budget] = await Promise.all([
         proposePreparation(project.id, {
@@ -206,6 +222,8 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
       setPreparation(prep);
       setBudgetProposal(budget);
       setExecutionId(nextExecutionId);
+      setReviewedPolicy(policy);
+      setReviewedSnapshot(reviewFingerprint(policy, prep, budget));
       setProposalOpen(true);
     } catch (error) {
       setProposalError(error instanceof Error ? error.message : "No se pudo preparar la propuesta.");
@@ -215,7 +233,14 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
   };
 
   const authorizeAll = async () => {
-    if (!preparation || !budgetProposal || !plan || !project || !preparation.authorization_digest || authorizing || partialAuthorization) return;
+    if (!preparation || !budgetProposal || !plan || !project || !reviewedPolicy || !preparation.authorization_digest || authorizing || partialAuthorization) return;
+    if (reviewFingerprint(makePolicy(), preparation, budgetProposal) !== reviewedSnapshot) {
+      setProposalError("La configuración cambió desde la revisión. Vuelve a preparar y revisar la propuesta antes de autorizar.");
+      setProposalOpen(false);
+      setPreparation(null);
+      setBudgetProposal(null);
+      return;
+    }
     setAuthorizing(true);
     setProposalError("");
     let executionCreated = false;
@@ -228,7 +253,7 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
         project_id: project.id,
         snapshot_id: plan.snapshot.id,
         preparation_id: preparation.preparation_id,
-        policy: makePolicy(),
+        policy: reviewedPolicy,
       });
       executionCreated = true;
       await authorizeExecution(executionId, proposed.authorization.digest);
@@ -239,7 +264,18 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
       void worktree;
     } catch (error) {
       setPartialAuthorization(true);
-      const suffix = executionCreated ? ` La ejecución ${executionId} puede consultarse en Historial.` : " Revisa el estado antes de intentar otra preparación; no se repetirá la secuencia automáticamente.";
+      const [prepState, budgetState, executionState] = await Promise.allSettled([
+        fetchPreparation(preparation.preparation_id),
+        fetchBudget(executionId),
+        fetchExecution(executionId),
+      ]);
+      const partial = {
+        preparation: prepState.status === "fulfilled" ? String(prepState.value.state) : "No consultable",
+        budget: budgetState.status === "fulfilled" ? String(budgetState.value.status ?? "Registrado") : "No consultable",
+        execution: executionState.status === "fulfilled" ? String(executionState.value.state) : "Aún no registrada",
+      };
+      setPartialState(partial);
+      const suffix = executionCreated ? ` La ejecución ${executionId} puede consultarse en Historial.` : " Revisa los estados persistidos; no se repetirán fases ni efectos Git automáticamente.";
       setProposalError(`${error instanceof Error ? error.message : "La autorización quedó incompleta."}${suffix}`);
     } finally {
       setAuthorizing(false);
@@ -258,8 +294,8 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
           <Card className="wizard-section">
             <WizardHeading step="01" title="Proyecto y plan" subtitle="La importación solo valida contenido; aquí eliges la base y el destino." />
             <div className="form-grid two-columns">
-              <Field label="Proyecto" required><select value={selectedProjectId} onChange={(event) => { setSelectedProjectId(event.target.value); setSelectedPlanId(""); }}><option value="">Seleccionar proyecto</option>{app.projects.filter((item) => !item.retired_at).map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field>
-              <Field label="Plan importado" required><select value={selectedPlanId} onChange={(event) => setSelectedPlanId(event.target.value)} disabled={!plans.length}><option value="">Seleccionar plan validado</option>{plans.map((item) => <option value={item.id} key={item.id}>{item.summary.title} · {shortSha(item.plan_hash)}</option>)}</select></Field>
+              <Field label="Proyecto" required><select value={selectedProjectId} onChange={(event) => { setSelectedProjectId(event.target.value); setSelectedPlanId(""); setPlan(null); setReview(null); setPlans([]); setScopes({}); setCommandSelections({}); setLoadingProject(Boolean(event.target.value)); setLoadingError(""); }}><option value="">Seleccionar proyecto</option>{app.projects.filter((item) => !item.retired_at).map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field>
+              <Field label="Plan importado" required><select value={selectedPlanId} onChange={(event) => { setSelectedPlanId(event.target.value); setPlan(null); setScopes({}); setCommandSelections({}); setLoadingError(""); }} disabled={!plans.length}><option value="">Seleccionar plan validado</option>{plans.map((item) => <option value={item.id} key={item.id}>{item.summary.title} · {shortSha(item.plan_hash)}</option>)}</select></Field>
               <Field label="Referencia base (rama o SHA)" required hint="Elige una rama local/remota o pega el SHA completo de un commit existente."><input list="base-references" value={baseRef} onChange={(event) => setBaseRef(event.target.value)} disabled={!review || branchMode === "continue"} placeholder="main o SHA completo" /><datalist id="base-references">{[...review?.git.local_branches ?? [], ...review?.git.remote_tracking_branches ?? []].map((item) => <option key={item} value={item} />)}</datalist></Field>
               <Field label="Modo de rama destino"><select value={branchMode} onChange={(event) => { setBranchMode(event.target.value as "new" | "continue"); setTargetBranch(""); }}><option value="new">Crear rama nueva</option><option value="continue">Continuar rama local</option></select></Field>
               <Field label={branchMode === "new" ? "Nueva rama de trabajo" : "Rama local existente"} required hint="main/master y ramas protegidas no pueden ser destinos."><input list={branchMode === "continue" ? "local-branches" : undefined} value={targetBranch} onChange={(event) => setTargetBranch(event.target.value)} placeholder="feat/mi-implementacion" /><datalist id="local-branches">{branches.map((item) => <option key={item} value={item} />)}</datalist>{branchIsProtected && <small className="field-error">La rama está protegida.</small>}</Field>
@@ -348,7 +384,9 @@ export function NewExecutionView({ projectId }: { projectId?: string }) {
       <Modal open={proposalOpen} title="Revisa la autorización completa" description="La confirmación crea el worktree autorizado y registra las autorizaciones vinculadas a estos digests." onClose={() => !authorizing && setProposalOpen(false)} wide>
         {preparation && budgetProposal && plan && <div className="authorization-review">
           <Notice tone="warning" title="Una confirmación, efectos Git controlados">El backend vuelve a validar proyecto, plan, referencia, cuotas, permisos y política. Si una fase falla, no se reintenta automáticamente.</Notice>
-          <div className="review-grid"><div><strong>Proyecto / plan</strong><span>{project?.name} · {plan.manifest.implementation.title}</span><code>{plan.snapshot.plan_hash}</code></div><div><strong>Base / rama</strong><span>{preparation.base_ref} ({shortSha(preparation.base_sha)}) → {preparation.target_branch}</span><code>{preparation.worktree_path}</code></div><div><strong>Modelo y esfuerzos</strong><span>{plan.manifest.defaults.model} · {roles.map((role) => `${roleTitles[role]} ${plan.manifest.defaults.reasoning[role]?.initial}/${plan.manifest.defaults.reasoning[role]?.max}`).join(" · ")}</span></div><div><strong>Presupuesto autorizado</strong><span>5 h: +{budgetProposal.windows.five_hours.authorized_points} pp · semana: +{budgetProposal.windows.weekly.authorized_points} pp</span><small>Margen preventivo: {budgetProposal.windows.five_hours.margin_points} / {budgetProposal.windows.weekly.margin_points} pp · reserva mínima según solicitud</small></div><div><strong>Scopes por hito</strong><span>{Object.entries(scopes).map(([id, value]) => `${id}: ${parsePathList(value.implementer).join(", ")}`).join(" · ")}</span></div><div><strong>Política Git</strong><span>Checkpoint local autorizado · {allowPublish ? `push a ${remote} por hito` : "sin push automático"}</span><small>Merge automático prohibido. Inicio live bloqueado.</small></div></div>
+          <div className="review-grid"><div><strong>Proyecto</strong><span>{project?.name} · {project?.id}</span></div><div><strong>Plan</strong><span>{plan.manifest.implementation.title} · formato {plan.manifest.schema_version}</span><code>{plan.snapshot.plan_hash}</code></div><div><strong>Rama y base</strong><span>{preparation.base_ref} · SHA {preparation.base_sha}</span><strong>Rama destino</strong><span>{preparation.target_branch} · remoto {preparation.remote ?? "ninguno"}</span><code>{preparation.worktree_path}</code></div><div><strong>Política Git</strong><span>Checkpoint: {allowCheckpoint ? "autorizado por hito" : "no autorizado"} · push: {allowPublish ? `autorizado a ${remote} por hito` : "no autorizado"}</span><small>Plan: commit por hito {plan.manifest.git.commit_per_milestone ? "sí" : "no"} · push propuesto {plan.manifest.git.auto_push ? "sí" : "no"} · merge automático prohibido.</small></div><div><strong>Controles de continuidad</strong><span>Máximo de ciclos de corrección: {maxCorrections}. Inicio live bloqueado.</span></div></div>
+          <AuthorizationReviewDetails plan={plan} preparation={preparation} budget={budgetProposal} scopes={scopes} commandSelections={commandSelections} roleInputs={roleInputs} policy={reviewedPolicy} fiveHours={fiveHours} weekly={weekly} />
+          {partialState && <details className="authorization-review-details" open><summary>Autorización parcial: estado recuperable</summary><dl className="summary-list"><div><dt>Preparación</dt><dd>{partialState.preparation} · {preparation.preparation_id} · digest {preparation.authorization_digest}</dd></div><div><dt>Presupuesto</dt><dd>{partialState.budget} · propuesta {budgetProposal.proposal_id}</dd></div><div><dt>Ejecución</dt><dd>{partialState.execution} · {executionId}</dd></div></dl><p>No se repiten llamadas con efectos. Consulta estos identificadores y reconcilia el estado antes de continuar.</p></details>}
           {roles.some((role) => roleInputs[role].sandbox === "danger-full-access") && <Notice tone="warning" title="Full access concede acceso amplio">El perfil no es sandbox ni aislamiento. Comprueba los permisos del sistema operativo y el contenido del worktree.</Notice>}
           <div className="modal-actions"><Button onClick={() => setProposalOpen(false)} disabled={authorizing}>Volver</Button><Button variant="primary" onClick={() => void authorizeAll()} disabled={authorizing || partialAuthorization}>{authorizing ? "Aplicando autorización…" : "Autorizar configuración"}</Button></div>
         </div>}
@@ -429,4 +467,55 @@ function toggleCommand(id: string, command: string, setter: React.Dispatch<React
     const selected = current[id] ?? [];
     return { ...current, [id]: selected.includes(command) ? selected.filter((item) => item !== command) : [...selected, command] };
   });
+}
+
+function AuthorizationReviewDetails({
+  plan,
+  preparation,
+  budget,
+  scopes,
+  commandSelections,
+  roleInputs,
+  policy,
+  fiveHours,
+  weekly,
+}: {
+  plan: PlanDetails;
+  preparation: Preparation;
+  budget: BudgetProposal;
+  scopes: Record<string, ScopeInput>;
+  commandSelections: Record<string, string[]>;
+  roleInputs: Record<RoleName, RoleInput>;
+  policy: ExecutionPolicy | null;
+  fiveHours: BudgetInput;
+  weekly: BudgetInput;
+}) {
+  const budgetValues = [
+    { label: "Ventana de cinco horas", proposal: budget.windows.five_hours, input: fiveHours },
+    { label: "Ventana semanal", proposal: budget.windows.weekly, input: weekly },
+  ];
+  return <section className="authorization-review-details">
+    <h3>Valores de autorización por hito</h3>
+    <p>Snapshot de cuota: {new Date(budget.quota_snapshot_at).toLocaleString("es-ES")}. Se conserva el baseline y sus reinicios.</p>
+    {budgetValues.map(({ label, proposal, input }) => <details key={label} open>
+      <summary>{label}: {input.mode === "all" ? "toda la cuota ordinaria disponible" : `+${proposal.authorized_points} pp adicionales`}</summary>
+      <div className="review-grid"><div><strong>Baseline consumido</strong><span>{proposal.baseline_used_percent}%</span></div><div><strong>Margen preventivo</strong><span>{proposal.margin_points} pp</span></div><div><strong>Reserva mínima</strong><span>{proposal.minimum_remaining_points ?? "sin mínimo"} pp</span></div><div><strong>Umbral de parada</strong><span>{proposal.stop_increment_points} pp de incremento</span></div><div><strong>Reinicio de baseline</strong><span>{new Date(proposal.baseline_resets_at).toLocaleString("es-ES")}</span></div></div>
+    </details>)}
+    {plan.manifest.milestones.map((milestone) => <details key={milestone.id}>
+      <summary>{milestone.id} · {milestone.title} · depende de {milestone.depends_on.length ? milestone.depends_on.join(", ") : "ninguno"}</summary>
+      <div className="review-grid">
+        <div><strong>Escritura de Implementer</strong><span>{parsePathList(scopes[milestone.id]?.implementer ?? "").join(", ") || "ninguna"}</span></div>
+        <div><strong>Entregables</strong><span>{parsePathList(scopes[milestone.id]?.deliverables ?? "").join(", ") || "ninguno"}</span></div>
+        <div><strong>Evidencias de Validator</strong><span>{parsePathList(scopes[milestone.id]?.evidence ?? "").join(", ") || "ninguna"}</span></div>
+        <div><strong>Evidencias propuestas por el plan</strong><pre>{JSON.stringify(milestone.evidence ?? {}, null, 2)}</pre></div>
+        {roles.map((role) => {
+          const permission = policy?.role_permissions[milestone.id]?.[role];
+          const effort = milestone.reasoning?.[role] ?? plan.manifest.defaults.reasoning[role];
+          return <div key={role}><strong>{roleTitles[role]} · {effort?.initial} inicial / {effort?.max} máximo</strong><span>Sandbox {permission?.sandbox ?? roleInputs[role].sandbox} · red {permission?.network_access ? "autorizada" : "deshabilitada"} · raíces {(permission?.additional_roots ?? []).join(", ") || "ninguna"}</span><small>{permission?.explicit_full_access_authorization ? "Full access autorizado explícitamente; no es aislamiento." : "Full access no autorizado."}</small></div>;
+        })}
+        <div className="review-command-list"><strong>Comandos autorizados y límites</strong>{(milestone.validation?.commands ?? []).map((command) => <div key={command.id}><Badge tone={commandSelections[milestone.id]?.includes(command.id) ? "success" : "neutral"}>{commandSelections[milestone.id]?.includes(command.id) ? "Autorizado" : "No autorizado"}</Badge><code>{command.command}</code><span>cwd {command.cwd} · límite {command.timeout_seconds}s · {command.required ? "obligatorio" : "opcional"}</span></div>)}</div>
+      </div>
+    </details>)}
+    <div className="review-grid"><div><strong>Identidad de preparación</strong><span>{preparation.preparation_id} · digest {preparation.authorization_digest}</span></div><div><strong>Autorización de presupuesto</strong><span>{budget.proposal_id} · digest {budget.digest}</span></div></div>
+  </section>;
 }

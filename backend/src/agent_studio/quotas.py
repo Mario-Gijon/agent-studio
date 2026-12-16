@@ -54,6 +54,7 @@ EXECUTION_STATES = {
     "PAUSED",
     "INTERRUPTION_UNCONFIRMED",
     "BLOCKED",
+    "CLOSED",
 }
 STATE_SCHEMA_VERSION = 2
 AUTH_TRACKING_STATES = {
@@ -1712,6 +1713,39 @@ class QuotaSupervisor:
     async def request_stop(self, execution_id: str, reason: str) -> dict[str, Any]:
         return await self._stop_execution(execution_id, reason)
 
+    async def close_execution(self, execution_id: str, reason: str) -> dict[str, Any]:
+        """Permanently close budget admission after owned work is confirmed idle."""
+        stopped = await self._stop_execution(execution_id, reason)
+        if (
+            stopped.get("status") != "PAUSED"
+            or stopped.get("interruption", {}).get("confirmed") is not True
+        ):
+            return stopped
+        now = _now_iso()
+
+        def close(state: dict[str, Any]) -> dict[str, Any]:
+            record = state["executions"].get(execution_id)
+            if not isinstance(record, dict):
+                raise BudgetPolicyError("execution budget was not found")
+            if record.get("status") == "CLOSED":
+                return state
+            if (
+                record.get("status") != "PAUSED"
+                or record.get("interruption", {}).get("confirmed") is not True
+                or record.get("violations")
+            ):
+                raise BudgetPolicyError("budget cannot close before interruption is confirmed")
+            record["status"] = "CLOSED"
+            record["history"].append(
+                {"timestamp": now, "event": "execution_cancelled", "status": "CLOSED"}
+            )
+            state["executions"][execution_id] = record
+            return state
+
+        return _public_execution(
+            self.store.update(close)["executions"][execution_id]
+        )
+
     async def resume(self, execution_id: str) -> dict[str, Any]:
         current = await self.status(refresh_if_stale=True)
         if not current["available"]:
@@ -2337,8 +2371,13 @@ class QuotaSupervisor:
                 return await self._emergency_stop_execution(execution_id, reason)
             if (
                 isinstance(record, dict)
-                and record.get("status") == "PAUSED"
-                and record.get("interruption", {}).get("confirmed") is True
+                and (
+                    record.get("status") == "CLOSED"
+                    or (
+                        record.get("status") == "PAUSED"
+                        and record.get("interruption", {}).get("confirmed") is True
+                    )
+                )
             ):
                 return _public_execution(record)
             return await self._stop_execution_once(execution_id, reason)

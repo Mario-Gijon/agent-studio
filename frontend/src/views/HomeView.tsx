@@ -13,8 +13,8 @@ import {
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
-import { fetchBudget, fetchExecutionEvents } from "../api";
-import type { ExecutionEvent, ExecutionState } from "../api/types";
+import { fetchBudget, fetchCodexQuotas, fetchExecutionEvents } from "../api";
+import type { CodexQuotas, ExecutionEvent, ExecutionState } from "../api/types";
 import { useAppState } from "../AppState";
 import { formatDate, roleLabels, shortSha, statusLabels, statusTone } from "../lib/format";
 import { Badge, Button, Card, EmptyState, SectionHeader } from "../components/ui";
@@ -30,6 +30,17 @@ const activeStatuses = new Set([
 
 export function HomeView() {
   const app = useAppState();
+  const refreshQuota = app.refreshQuota;
+  const refreshExecutions = app.refreshExecutions;
+  const hasActiveExecution = app.executions.some((item) => activeStatuses.has(item.state));
+  useEffect(() => {
+    void refreshQuota();
+    const timer = window.setInterval(() => {
+      void refreshQuota();
+      if (hasActiveExecution) void refreshExecutions();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveExecution, refreshExecutions, refreshQuota]);
   const activeExecution = useMemo(
     () => app.executions.find((item) => activeStatuses.has(item.state)) ?? null,
     [app.executions],
@@ -149,6 +160,7 @@ function ActiveExecutionCard({ execution }: { execution: ExecutionState }) {
   const app = useAppState();
   const [events, setEvents] = useState<ExecutionEvent[]>([]);
   const [budget, setBudget] = useState<Record<string, unknown> | null>(null);
+  const [quotaObservation, setQuotaObservation] = useState<CodexQuotas | null>(null);
   const project = app.projects.find((item) => item.id === execution.project_id);
   const completed = execution.completed_milestones.length;
   const total = execution.milestone_order.length;
@@ -158,17 +170,28 @@ function ActiveExecutionCard({ execution }: { execution: ExecutionState }) {
 
   useEffect(() => {
     let active = true;
-    void fetchExecutionEvents(execution.execution_id)
-      .then((result) => { if (active) setEvents(result.events.slice(-4).reverse()); })
-      .catch(() => setEvents([]));
-    void fetchBudget(execution.execution_id)
-      .then((result) => { if (active) setBudget(result); })
-      .catch(() => setBudget(null));
-    return () => { active = false; };
+    const refreshObservedSummary = async () => {
+      const [eventsResult, budgetResult, quotaResult] = await Promise.allSettled([
+        fetchExecutionEvents(execution.execution_id),
+        fetchBudget(execution.execution_id),
+        fetchCodexQuotas(),
+      ]);
+      if (!active) return;
+      if (eventsResult.status === "fulfilled") setEvents(eventsResult.value.events.slice(-4).reverse());
+      if (budgetResult.status === "fulfilled") setBudget(budgetResult.value);
+      if (quotaResult.status === "fulfilled") setQuotaObservation(quotaResult.value);
+    };
+    void refreshObservedSummary();
+    const timer = window.setInterval(() => void refreshObservedSummary(), 30_000);
+    return () => { active = false; window.clearInterval(timer); };
   }, [execution.execution_id]);
 
-  const sessions = (execution.sessions ?? []).filter((item) => item.milestone_id === execution.current_milestone);
-  const budgetWindowProgress = budget?.window_progress as Record<string, { observed_increment?: number; budget_points?: number }> | undefined;
+  const roles = ["orchestrator", "implementer", "validator"].map((role) => {
+    const turn = execution.role_turns.filter((item) => item.role === role && item.milestone_id === execution.current_milestone).at(-1);
+    const effort = execution.effort_ledger[execution.current_milestone ?? ""]?.[role];
+    return { role, status: homeRoleStatus(String(turn?.status ?? ""), execution.state), task: String(turn?.task_id ?? ""), effort: String(effort?.current ?? "—") };
+  });
+  const budgetWindowProgress = budget?.window_progress as Record<string, { cumulative_account_increment_points?: number }> | undefined;
   return (
     <Card className="active-execution-card">
       <div className="active-execution-top">
@@ -191,23 +214,13 @@ function ActiveExecutionCard({ execution }: { execution: ExecutionState }) {
       </div>
       <div className="active-run-lower">
         <div className="active-roles">
-          <p className="mini-label">SESIONES DEL HITO</p>
-          {sessions.length ? sessions.slice(-3).map((session, index) => {
-            const role = String(session.role ?? "agent");
-            const profile = execution.role_profiles[execution.current_milestone ?? ""]?.[role] ?? {};
-            const requested = String(profile.initial_effort ?? "—");
-            const effective = profile.effort_effective == null ? "desconocido" : String(profile.effort_effective);
-            return (
-              <div className="active-role-row" key={`${role}-${String(session.thread_id ?? index)}`}>
-                <Bot size={14} /><strong>{roleLabels[role] ?? role}</strong><span>{requested} solicitado</span><small>{effective === "desconocido" ? "efectivo desconocido" : `${effective} efectivo`}</small>
-              </div>
-            );
-          }) : <span className="subtle-copy">No hay sesión asociada a un hito activo.</span>}
+          <p className="mini-label">ESTADO OBSERVABLE DE LOS ROLES</p>
+          {roles.map((item) => <div className="active-role-row" key={item.role}><Bot size={14} /><strong>{roleLabels[item.role] ?? item.role}</strong><span>{item.status}</span><small>{item.effort} solicitado{item.task ? ` · ${item.task}` : ""}; efectivo desconocido</small></div>)}
         </div>
         <div className="observed-budget">
           <p className="mini-label">PRESUPUESTO OBSERVADO</p>
           {budgetWindowProgress ? Object.entries(budgetWindowProgress).slice(0, 2).map(([key, value]) => (
-            <div className="budget-line" key={key}><span>{key === "five_hours" ? "5 horas" : "Semanal"}</span><strong>{value.observed_increment == null ? "Sin observación" : `${value.observed_increment.toFixed(1)} pp`}</strong><small>{value.budget_points == null ? "" : `de ${value.budget_points} pp autorizados`}</small></div>
+            <div className="budget-line" key={key}><span>{key === "five_hours" ? "5 horas" : "Semanal"}</span><strong>{value.cumulative_account_increment_points == null ? "Sin observación" : `${value.cumulative_account_increment_points.toFixed(1)} pp`}</strong><small>{quotaObservation?.freshness?.state === "fresh" ? `${quotaObservation.windows[key as "five_hours" | "weekly"]?.remaining_percent ?? "—"}% restante` : "observación obsoleta o ausente"}</small></div>
           )) : <span className="subtle-copy">Sin balance observado disponible.</span>}
         </div>
       </div>
@@ -224,8 +237,21 @@ function eventLabel(event: string) {
 }
 
 function authLabel(state: string | undefined) {
+  if (state === "authenticated") return "Autenticado";
   if (state === "unauthenticated") return "Sin autenticar";
   if (state === "unavailable") return "No disponible";
   if (state === "unknown") return "No confirmado";
   return "Sin lectura";
+}
+
+function homeRoleStatus(status: string, executionState: string) {
+  if (status === "start_pending") return "Preparando sesión";
+  if (status === "inProgress") return "Trabajando";
+  if (status === "completed") return "Completado";
+  if (status === "failed" || status === "declined") return "Bloqueado";
+  if (["interrupted", "cancelled"].includes(status)) return "Interrumpido";
+  if (executionState === "STOPPING") return "Interrumpiendo";
+  if (["PAUSED", "INTERRUPTION_UNCONFIRMED", "RECOVERY_REQUIRED"].includes(executionState)) return "Interrumpido";
+  if (["BLOCKED", "FAILED"].includes(executionState)) return "Bloqueado";
+  return status ? "Estado desconocido" : "Pendiente";
 }

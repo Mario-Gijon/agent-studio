@@ -85,6 +85,12 @@ class SimulationQuotas:
         self.record["status"] = "PAUSED"
         return dict(self.record)
 
+    async def close_execution(self, execution_id: str, reason: str) -> dict[str, Any]:
+        result = await self.request_stop(execution_id, reason)
+        if result["interruption"].get("confirmed") is True:
+            self.record["status"] = "CLOSED"
+        return dict(self.record)
+
     async def resume(self, execution_id: str) -> dict[str, Any]:
         assert execution_id == self.record["execution_id"]
         self.record["status"] = "READY"
@@ -771,6 +777,46 @@ async def test_pause_resume_and_process_recovery_do_not_start_live_runtime(
     assert restarted.get("run.sim01")["state"] == "RECOVERY_REQUIRED"
     with pytest.raises(AutonomyDisabledError):
         restarted.start_live("run.sim01")
+
+
+@pytest.mark.asyncio
+async def test_definitive_cancel_closes_admission_and_preserves_worktree(
+    tmp_path: Path,
+) -> None:
+    service, quota, prepared, _ids = _harness(tmp_path)
+    preserved = Path(prepared["worktree_path"]) / "pending-review.txt"
+    preserved.parent.mkdir(parents=True, exist_ok=True)
+    preserved.write_text("keep this work for inspection\n", encoding="utf-8")
+
+    result = await service.request_cancel("run.sim01")
+
+    assert result["state"] == "CANCELLED"
+    assert result["budget_close"]["status"] == "CLOSED"
+    assert result["stop_reason"] == "user_cancelled"
+    assert preserved.read_text(encoding="utf-8") == "keep this work for inspection\n"
+    assert quota.record["status"] == "CLOSED"
+    with pytest.raises(ExecutionError, match="only a confirmed paused execution"):
+        await service.resume("run.sim01")
+    assert (await service.request_cancel("run.sim01"))["state"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_definitive_cancel_remains_unconfirmed_when_owned_work_is_ambiguous(
+    tmp_path: Path,
+) -> None:
+    service, quota, _prepared, _ids = _harness(tmp_path)
+
+    async def ambiguous_close(_execution_id: str, _reason: str) -> dict[str, Any]:
+        quota.record["status"] = "INTERRUPTION_UNCONFIRMED"
+        quota.record["interruption"] = {"confirmed": False}
+        return dict(quota.record)
+
+    quota.close_execution = ambiguous_close  # type: ignore[method-assign]
+    result = await service.request_cancel("run.sim01")
+
+    assert result["state"] == "INTERRUPTION_UNCONFIRMED"
+    assert result["budget_close"]["status"] == "UNCONFIRMED"
+    assert result["state"] != "CANCELLED"
 
 
 @pytest.mark.asyncio

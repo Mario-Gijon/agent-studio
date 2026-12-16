@@ -90,6 +90,14 @@ function App() {
     setLoading(false);
   }, []);
 
+  const refreshQuota = useCallback(async () => {
+    try { setQuotas(await fetchCodexQuotas()); } catch { /* Keep last sample and its backend freshness metadata. */ }
+  }, []);
+
+  const refreshExecutions = useCallback(async () => {
+    try { setExecutions((await fetchExecutions()).executions); } catch { /* Preserve persisted snapshot already on screen. */ }
+  }, []);
+
   useEffect(() => {
     const updatePath = () => setPath(currentPath());
     window.addEventListener("hashchange", updatePath);
@@ -112,6 +120,8 @@ function App() {
     tokenReady,
     lastRefreshAt,
     refresh,
+    refreshQuota,
+    refreshExecutions,
     navigate,
     notify,
   }), [
@@ -128,6 +138,8 @@ function App() {
     tokenReady,
     lastRefreshAt,
     refresh,
+    refreshQuota,
+    refreshExecutions,
     navigate,
     notify,
   ]);
@@ -139,7 +151,8 @@ function App() {
       return <NewExecutionView projectId={projectId} />;
     }
     if (path.startsWith("#/ejecucion/")) {
-      return <ExecutionDetailView executionId={decodeURIComponent(path.slice("#/ejecucion/".length))} />;
+      const executionId = decodeURIComponent(path.slice("#/ejecucion/".length));
+      return <ExecutionDetailView key={executionId} executionId={executionId} />;
     }
     if (path.startsWith("#/proyectos")) return <ProjectsView />;
     if (path.startsWith("#/historial")) return <HistoryView />;

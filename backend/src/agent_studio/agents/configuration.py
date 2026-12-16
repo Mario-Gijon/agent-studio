@@ -126,6 +126,18 @@ def available_skill_ids() -> frozenset[str]:
     return frozenset(skills)
 
 
+def read_role_instructions(role: str) -> str:
+    """Return a versioned role instruction by its fixed catalog identifier."""
+    return _role_instructions(_role(role))
+
+
+def read_skill(skill_id: str) -> Skill:
+    """Return one versioned skill by its fixed catalog identifier."""
+    if not isinstance(skill_id, str) or skill_id not in EXPECTED_SKILLS:
+        raise AgentConfigurationError("Skill is not present in the approved catalog")
+    return _load_skill_catalog()[skill_id]
+
+
 def resolve_profile(
     role: AgentRole | str,
     milestone_id: str,

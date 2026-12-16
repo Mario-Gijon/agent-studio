@@ -34,7 +34,7 @@ export function ProjectsView() {
   const [registerPath, setRegisterPath] = useState("");
   const [registerName, setRegisterName] = useState("");
   const [registering, setRegistering] = useState(false);
-  const [loadingProject, setLoadingProject] = useState(false);
+  const [loadingProject, setLoadingProject] = useState(Boolean(initialId));
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importIssues, setImportIssues] = useState<unknown[]>([]);
@@ -50,8 +50,6 @@ export function ProjectsView() {
   const selectedProject = useMemo(() => app.projects.find((item) => item.id === selectedId) ?? null, [app.projects, selectedId]);
 
   const loadProject = async (projectId: string) => {
-    setLoadingProject(true);
-    setError(null);
     try {
       const [gitReview, planResult] = await Promise.all([fetchProjectReview(projectId), fetchPlans(projectId)]);
       setReview(gitReview);
@@ -69,11 +67,25 @@ export function ProjectsView() {
   };
 
   useEffect(() => {
-    if (selectedId) void loadProject(selectedId);
-    else {
-      setReview(null);
-      setPlans([]);
-    }
+    let active = true;
+    if (!selectedId) return;
+    Promise.all([fetchProjectReview(selectedId), fetchPlans(selectedId)])
+      .then(([gitReview, planResult]) => {
+        if (!active) return;
+        setReview(gitReview);
+        setPlans(planResult.plans);
+        setSelectedPlan(null);
+        setMetadataName(gitReview.project?.name ?? "");
+        setMetadataDescription(gitReview.project?.description ?? "");
+      })
+      .catch((caught: unknown) => {
+        if (!active) return;
+        setError(caught instanceof Error ? caught.message : "No se pudo consultar el repositorio.");
+        setReview(null);
+        setPlans([]);
+      })
+      .finally(() => { if (active) setLoadingProject(false); });
+    return () => { active = false; };
   }, [selectedId]);
 
   const registerProject = async (event: FormEvent) => {
@@ -90,6 +102,7 @@ export function ProjectsView() {
       await app.refresh();
       setRegisterPath("");
       setRegisterName("");
+      setLoadingProject(true);
       setSelectedId(created.id);
       app.notify("Repositorio registrado sin mover ni modificar sus archivos.", "success");
     } catch (caught) {
@@ -160,6 +173,7 @@ export function ProjectsView() {
         description: metadataDescription,
       });
       await app.refresh();
+      setLoadingProject(true);
       await loadProject(selectedId);
       setMetadataEditing(false);
       app.notify("Metadatos actualizados.", "success");
@@ -177,6 +191,7 @@ export function ProjectsView() {
       await api.delete(`/api/v1/projects/${encodeURIComponent(selectedId)}`);
       await app.refresh();
       setSelectedId(null);
+      setLoadingProject(false);
       setReview(null);
       setPlans([]);
       setRetireOpen(false);
@@ -229,7 +244,15 @@ export function ProjectsView() {
                     type="button"
                     key={project.id}
                     className={`project-list-item ${selectedId === project.id ? "project-list-item-active" : ""}`}
-                    onClick={() => setSelectedId(project.id)}
+                    onClick={() => {
+                      setLoadingProject(true);
+                      setReview(null);
+                      setPlans([]);
+                      setSelectedPlan(null);
+                      setError(null);
+                      setSelectedId(project.id);
+                      if (selectedId === project.id) void loadProject(project.id);
+                    }}
                   >
                     <span className="project-mark"><GitBranch size={16} /></span>
                     <span className="project-list-copy"><strong>{project.name}</strong><small>{project.checkout_root}</small></span>
@@ -264,7 +287,7 @@ export function ProjectsView() {
                 onSave={saveMetadata}
                 saving={savingMetadata}
                 onRetire={() => setRetireOpen(true)}
-                onRefresh={() => void loadProject(selectedProject.id)}
+                onRefresh={() => { setLoadingProject(true); setError(null); void loadProject(selectedProject.id); }}
               />
               <PlansPanel
                 plans={plans}

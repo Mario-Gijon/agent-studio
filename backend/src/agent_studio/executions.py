@@ -92,6 +92,7 @@ EXECUTION_STATES = {
     "FAILED",
     "PUBLICATION_PENDING",
     "COMPLETED",
+    "CANCELLED",
 }
 ACTIVE_STATES = {"RUNNING", "STOPPING", "INTERRUPTION_UNCONFIRMED", "PUBLICATION_PENDING"}
 MILESTONE_STATES = {
@@ -118,16 +119,20 @@ TASK_STATES = {
     "COMPLETED",
     "BLOCKED",
     "FAILED",
+    "CANCELLED",
     "INTERRUPTION_UNCONFIRMED",
 }
 TASK_TRANSITIONS = {
-    "AUTHORIZED": {"IMPLEMENTING", "PAUSED", "BLOCKED", "FAILED", "INTERRUPTION_UNCONFIRMED"},
+    "AUTHORIZED": {
+        "IMPLEMENTING", "PAUSED", "BLOCKED", "FAILED", "CANCELLED", "INTERRUPTION_UNCONFIRMED"
+    },
     "IMPLEMENTING": {
         "VALIDATING",
         "CORRECTING",
         "PAUSED",
         "BLOCKED",
         "FAILED",
+        "CANCELLED",
         "INTERRUPTION_UNCONFIRMED",
     },
     "VALIDATING": {
@@ -135,6 +140,7 @@ TASK_TRANSITIONS = {
         "CHECKPOINTING",
         "BLOCKED",
         "FAILED",
+        "CANCELLED",
         "INTERRUPTION_UNCONFIRMED",
         "PAUSED",
     },
@@ -143,6 +149,7 @@ TASK_TRANSITIONS = {
         "PAUSED",
         "BLOCKED",
         "FAILED",
+        "CANCELLED",
         "INTERRUPTION_UNCONFIRMED",
     },
     "CORRECTING": {
@@ -150,6 +157,7 @@ TASK_TRANSITIONS = {
         "PAUSED",
         "BLOCKED",
         "FAILED",
+        "CANCELLED",
         "INTERRUPTION_UNCONFIRMED",
     },
     "CHECKPOINTING": {
@@ -157,17 +165,19 @@ TASK_TRANSITIONS = {
         "PAUSED",
         "BLOCKED",
         "FAILED",
+        "CANCELLED",
         "INTERRUPTION_UNCONFIRMED",
     },
-    "PAUSED": {"INTERRUPTION_UNCONFIRMED", "BLOCKED"},
+    "PAUSED": {"INTERRUPTION_UNCONFIRMED", "BLOCKED", "CANCELLED"},
     "COMPLETED": set(),
     "BLOCKED": set(),
     "FAILED": set(),
-    "INTERRUPTION_UNCONFIRMED": {"BLOCKED"},
+    "CANCELLED": set(),
+    "INTERRUPTION_UNCONFIRMED": {"BLOCKED", "CANCELLED"},
 }
 EXECUTION_TRANSITIONS = {
     "PENDING_AUTHORIZATION": {"READY", "BLOCKED", "RECOVERY_REQUIRED"},
-    "READY": {"RUNNING", "STOPPING", "BLOCKED", "RECOVERY_REQUIRED"},
+    "READY": {"RUNNING", "STOPPING", "BLOCKED", "RECOVERY_REQUIRED", "CANCELLED"},
     "RUNNING": {
         "STOPPING",
         "PAUSED",
@@ -177,10 +187,13 @@ EXECUTION_TRANSITIONS = {
         "FAILED",
         "PUBLICATION_PENDING",
         "COMPLETED",
+        "CANCELLED",
     },
-    "STOPPING": {"PAUSED", "INTERRUPTION_UNCONFIRMED", "BLOCKED", "RECOVERY_REQUIRED"},
-    "PAUSED": {"READY", "RECOVERY_REQUIRED", "INTERRUPTION_UNCONFIRMED", "BLOCKED"},
-    "INTERRUPTION_UNCONFIRMED": {"RECOVERY_REQUIRED", "PAUSED", "BLOCKED"},
+    "STOPPING": {"PAUSED", "INTERRUPTION_UNCONFIRMED", "BLOCKED", "RECOVERY_REQUIRED", "CANCELLED"},
+    "PAUSED": {
+        "READY", "RECOVERY_REQUIRED", "INTERRUPTION_UNCONFIRMED", "BLOCKED", "STOPPING", "CANCELLED"
+    },
+    "INTERRUPTION_UNCONFIRMED": {"RECOVERY_REQUIRED", "PAUSED", "BLOCKED", "STOPPING"},
     "RECOVERY_REQUIRED": {
         "RUNNING",
         "PAUSED",
@@ -198,6 +211,7 @@ EXECUTION_TRANSITIONS = {
         "INTERRUPTION_UNCONFIRMED",
     },
     "COMPLETED": {"RECOVERY_REQUIRED"},
+    "CANCELLED": set(),
 }
 MAX_EVENT_BYTES = 64 * 1024 * 1024
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -2316,6 +2330,8 @@ class ExecutionService:
         try:
             for milestone_id in state["milestone_order"]:
                 current = self.get(execution_id)
+                if current["state"] == "CANCELLED":
+                    return current
                 if milestone_id in current["completed_milestones"]:
                     if current["authorization"]["policy"][
                         "allow_publish"
@@ -2336,6 +2352,8 @@ class ExecutionService:
                 if current["authorization"]["policy"]["allow_publish"]:
                     await self._publish(execution_id, milestone_id)
             current = self.get(execution_id)
+            if current["state"] == "CANCELLED":
+                return current
             if len(current["completed_milestones"]) != len(current["milestone_order"]):
                 raise ExecutionError("not all plan milestones reached a verified completion")
             if not current["authorization"]["policy"]["allow_publish"]:
@@ -2360,6 +2378,7 @@ class ExecutionService:
                 "INTERRUPTION_UNCONFIRMED",
                 "PAUSED",
                 "STOPPING",
+                "CANCELLED",
             }:
                 status = (
                     "BLOCKED" if isinstance(exc, (ExecutionError, BudgetPolicyError)) else "FAILED"
@@ -2395,7 +2414,7 @@ class ExecutionService:
         try:
             quota = await self.quotas.request_stop(execution_id, reason)
             confirmed = (
-                quota.get("status") == "PAUSED"
+                quota.get("status") in {"PAUSED", "CLOSED"}
                 and quota.get("interruption", {}).get("confirmed") is True
             )
         except Exception:
@@ -3982,6 +4001,76 @@ class ExecutionService:
         )
         return self.get(execution_id)
 
+    async def request_cancel(
+        self, execution_id: str, reason: str = "user_cancelled"
+    ) -> dict[str, Any]:
+        """Permanently stop this execution only after owned work is confirmed idle."""
+        state = self.get(execution_id)
+        if state["state"] == "CANCELLED":
+            return state
+        if state["state"] not in {
+            "READY",
+            "RUNNING",
+            "STOPPING",
+            "PAUSED",
+            "INTERRUPTION_UNCONFIRMED",
+        }:
+            raise ExecutionError("execution cannot be stopped definitively from its current state")
+        self._memory_blocked.add(execution_id)
+        if state["state"] != "STOPPING":
+            self.store.update(
+                execution_id,
+                "execution.cancellation_requested",
+                {"reason": reason},
+                lambda current: (
+                    _transition_execution(current, "STOPPING"),
+                    current.update({"stop_reason": reason}),
+                ),
+            )
+        try:
+            quota = await self.quotas.close_execution(execution_id, reason)
+        except Exception as exc:
+            self.store.update(
+                execution_id,
+                "execution.cancellation_unconfirmed",
+                {"reason": reason, "cause": "budget_close_unavailable"},
+                lambda current: (
+                    _record_budget_close(current, "UNCONFIRMED", reason),
+                    _transition_execution(current, "INTERRUPTION_UNCONFIRMED"),
+                    _stop_current_task(current, "INTERRUPTION_UNCONFIRMED"),
+                ),
+            )
+            raise ExecutionError("definitive stop remains unconfirmed") from exc
+        confirmed = (
+            quota.get("status") == "CLOSED"
+            and quota.get("interruption", {}).get("confirmed") is True
+        )
+        if confirmed:
+            self.store.update(
+                execution_id,
+                "execution.cancelled",
+                {"reason": reason, "budget_status": quota.get("status")},
+                lambda current: (
+                    _record_budget_close(current, "CLOSED", reason),
+                    _transition_execution(current, "CANCELLED"),
+                    _stop_current_task(current, "CANCELLED"),
+                    current.update({"stop_reason": reason}),
+                ),
+            )
+            return self.get(execution_id)
+        next_state = "BLOCKED" if quota.get("status") == "BLOCKED" else "INTERRUPTION_UNCONFIRMED"
+        self.store.update(
+            execution_id,
+            "execution.cancellation_unconfirmed",
+            {"reason": reason, "budget_status": quota.get("status")},
+            lambda current: (
+                _record_budget_close(current, "UNCONFIRMED", reason),
+                _transition_execution(current, next_state),
+                _stop_current_task(current, next_state),
+            ),
+        )
+        return self.get(execution_id)
+
     async def _block_after_interruption(self, execution_id: str, reason: str) -> None:
         self._memory_blocked.add(execution_id)
         try:
@@ -4732,7 +4821,7 @@ def _transition_task(state: dict[str, Any], new_state: str) -> None:
 def _stop_current_task(state: dict[str, Any], new_state: str) -> None:
     if state.get("current_task") is None:
         return
-    if state.get("current_task_state") in {"COMPLETED", "BLOCKED", "FAILED"}:
+    if state.get("current_task_state") in {"COMPLETED", "BLOCKED", "FAILED", "CANCELLED"}:
         return
     _transition_task(state, new_state)
 
@@ -4740,7 +4829,7 @@ def _stop_current_task(state: dict[str, Any], new_state: str) -> None:
 def _fail_current_task(state: dict[str, Any], new_state: str) -> None:
     if state.get("current_task") is None:
         return
-    if state.get("current_task_state") in {"COMPLETED", "BLOCKED", "FAILED"}:
+    if state.get("current_task_state") in {"COMPLETED", "BLOCKED", "FAILED", "CANCELLED"}:
         return
     if new_state not in TASK_TRANSITIONS.get(state["current_task_state"], set()):
         new_state = "BLOCKED"

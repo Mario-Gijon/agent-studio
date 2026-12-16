@@ -53,6 +53,12 @@ class AgentStudioApi {
     return this.localToken;
   }
 
+  async renewLocalToken(): Promise<string> {
+    this.localToken = null;
+    this.tokenPromise = null;
+    return this.initialize();
+  }
+
   private async requestToken(): Promise<string> {
     const response = await fetch(this.url("/api/v1/local-token"), {
       headers: { Accept: "application/json" },
@@ -184,6 +190,8 @@ export const fetchCodexQuotas = () => api.get<CodexQuotas>("/api/v1/quotas/statu
 export const fetchProjects = () => api.get<{ projects: Project[] }>("/api/v1/projects");
 export const fetchExecutions = () => api.get<{ executions: ExecutionState[] }>("/api/v1/executions");
 export const fetchAgentCatalog = () => api.get<AgentCatalog>("/api/v1/agents/catalog");
+export const fetchAgentInstructions = (role: string) => api.get<{ resource_id: string; content: string }>(`/api/v1/agents/catalog/roles/${encodeURIComponent(role)}/instructions`);
+export const fetchAgentSkill = (skill: string) => api.get<{ resource_id: string; content: string; sha256: string }>(`/api/v1/agents/catalog/skills/${encodeURIComponent(skill)}`);
 export const fetchSettings = () => api.get<AppSettings>("/api/v1/settings");
 export const fetchTestEnvironment = () => api.get<TestEnvironment>("/api/v1/test/environment");
 export const fetchProjectReview = (id: string) => api.get<GitReview>(`/api/v1/projects/${encodeURIComponent(id)}`);
@@ -244,6 +252,8 @@ export const authorizeExecution = (id: string, digest: string) =>
   api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/authorize`, { digest });
 export const pauseExecution = (id: string) =>
   api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/pause`, { reason: "manual_pause" });
+export const cancelExecution = (id: string) =>
+  api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/cancel`, { reason: "user_cancelled" });
 export const resumeExecution = (id: string) => api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/resume`);
 export const reconcileExecution = (id: string) => api.post<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}/reconcile`);
 export const reauthorizeExecutionBudget = (id: string) =>

@@ -242,3 +242,11 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - El lock que protege la lease del supervisor se separa del lock que usa el waiter de eventos. Se adquiere sin bloqueo sincrónico: una segunda coroutine no detiene el event loop antes de recibir rechazo por `flock`; las regresiones concurrentes y Playwright cubren ambos casos.
 - El backend no ofrece un stop definitivo distinto de la pausa recuperable; la UI muestra la opción Detener deshabilitada con ese motivo y no crea una ruta adicional.
 - Ningún test usa Codex real ni abre turnos. Las cuotas visibles en el test están identificadas como sintéticas. La interfaz normal continúa deshabilitando inicio live; AS.07/AS.08 y la decisión humana de riesgo permanecen pendientes.
+
+## AS.06-D42 — Reconciliación UI y parada definitiva
+
+- El cursor del WebSocket representa el último evento aplicado por la interfaz, no la secuencia más nueva del snapshot. La lectura del snapshot y replay del servidor comparte una revisión persistida; discontinuidades fuerzan reconciliación y la UI descarta respuestas antiguas. La prueba E2E agrega eventos mientras el cliente está desconectado y verifica replay sin duplicados.
+- Inicio refresca cuotas con una cadencia moderada; el detalle consulta el estado de presupuesto por eventos y metadatos. Los estados de rol derivan de operaciones y eventos persistidos y no declaran inferencia solo por tener una sesión asociada.
+- La revisión final muestra el conjunto de autorización por hito y liga la confirmación a los valores revisados. Las autorizaciones parciales se consultan y se muestran sin repetir automáticamente efectos Git.
+- `Detener definitivamente` cierra admisión y solicita al supervisor presupuestario cerrar el trabajo propio. Solo registra `CANCELLED` si la interrupción e inactividad están confirmadas; de lo contrario persiste `BLOCKED` o `INTERRUPTION_UNCONFIRMED`, manteniendo el árbol y checkpoints.
+- Los cambios de usabilidad son locales: contraste y texto, etiqueta de título, traducciones naturales y consulta desplegable de perfiles/skills versionados. No cambian la distribución ni paleta aprobadas por Mario.

@@ -27,7 +27,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from agent_studio.agents.configuration import available_skill_ids
+from agent_studio.agents.configuration import (
+    AgentConfigurationError,
+    available_skill_ids,
+    read_role_instructions,
+    read_skill,
+)
 from agent_studio.codex.app_server import CodexAppServer, CodexUnavailableError
 from agent_studio.codex.service import CodexDiagnostics
 from agent_studio.executions import (
@@ -171,6 +176,10 @@ class ExecutionAuthorizeRequest(StrictModel):
 
 class ExecutionStopRequest(StrictModel):
     reason: str = Field(default="manual_pause", pattern=r"^manual_pause$")
+
+
+class ExecutionCancelRequest(StrictModel):
+    reason: str = Field(default="user_cancelled", pattern=r"^user_cancelled$")
 
 
 def create_app(
@@ -472,36 +481,40 @@ def create_app(
         service = websocket.app.state.executions
         cursor = after_sequence
         try:
-            state, sequence = service.store.read_snapshot(execution_id)
+            state, sequence, replay = service.store.read_events_snapshot(
+                execution_id, after_sequence
+            )
             await websocket.send_json({"type": "snapshot", "sequence": sequence, "state": state})
-            cursor = sequence
             if after_sequence > sequence:
                 await websocket.send_json(
                     {"type": "reconcile_required", "reason": "cursor_ahead_of_snapshot"}
                 )
-            elif after_sequence > 0:
-                cursor = after_sequence
-                for item in service.events_after(execution_id, after_sequence):
-                    if item["sequence"] != cursor + 1:
+                cursor = sequence
+            else:
+                replay_cursor = after_sequence
+                for item in replay:
+                    if item["sequence"] != replay_cursor + 1:
                         await websocket.send_json(
                             {"type": "reconcile_required", "reason": "event_sequence_gap"}
                         )
-                        state, sequence = service.store.read_snapshot(execution_id)
-                        await websocket.send_json(
-                            {"type": "snapshot", "sequence": sequence, "state": state}
-                        )
-                        cursor = sequence
                         break
                     await websocket.send_json({"type": "event", "event": item})
-                    cursor = item["sequence"]
-                cursor = max(cursor, sequence)
+                    replay_cursor = item["sequence"]
+                if replay_cursor != sequence:
+                    await websocket.send_json(
+                        {"type": "reconcile_required", "reason": "event_sequence_gap"}
+                    )
+                cursor = sequence
 
             while True:
                 latest_state, latest_sequence = await asyncio.to_thread(
                     service.store.wait_for_change, execution_id, cursor, 15
                 )
                 if latest_sequence > cursor:
-                    events = service.events_after(execution_id, cursor)
+                    latest_state, latest_sequence, events = await asyncio.to_thread(
+                        service.store.read_events_snapshot, execution_id, cursor
+                    )
+                    gap = False
                     for item in events:
                         if item["sequence"] != cursor + 1:
                             await websocket.send_json(
@@ -517,11 +530,17 @@ def create_app(
                                     "state": latest_state,
                                 }
                             )
-                            cursor = latest_sequence
+                            gap = True
                             break
                         await websocket.send_json({"type": "event", "event": item})
                         cursor = item["sequence"]
-                    cursor = max(cursor, latest_sequence)
+                    if not gap and cursor != latest_sequence:
+                        await websocket.send_json(
+                            {"type": "reconcile_required", "reason": "event_sequence_gap"}
+                        )
+                        gap = True
+                    if gap:
+                        cursor = latest_sequence
                     await websocket.send_json(
                         {
                             "type": "snapshot",
@@ -575,6 +594,28 @@ def create_app(
             },
         }
 
+    @app.get("/api/v1/agents/catalog/roles/{role_id}/instructions")
+    def agent_instructions(role_id: str) -> dict[str, str]:
+        try:
+            content = read_role_instructions(role_id)
+        except (AgentConfigurationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=404, detail="Role instructions are unavailable"
+            ) from exc
+        return {"resource_id": role_id, "content": content}
+
+    @app.get("/api/v1/agents/catalog/skills/{skill_id}")
+    def agent_skill(skill_id: str) -> dict[str, str]:
+        try:
+            skill = read_skill(skill_id)
+        except AgentConfigurationError as exc:
+            raise HTTPException(status_code=404, detail="Skill is unavailable") from exc
+        return {
+            "resource_id": skill.skill_id,
+            "content": skill.content,
+            "sha256": skill.sha256,
+        }
+
     @app.post("/api/v1/executions/{execution_id}/authorize")
     def authorize_execution(
         execution_id: str, body: ExecutionAuthorizeRequest, request: Request
@@ -618,6 +659,18 @@ def create_app(
             return await request.app.state.executions.request_pause(execution_id, body.reason)
         except ExecutionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/executions/{execution_id}/cancel")
+    async def cancel_execution(
+        execution_id: str, body: ExecutionCancelRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return await request.app.state.executions.request_cancel(execution_id, body.reason)
+        except ExecutionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Execution was not found") from exc
 
     @app.post("/api/v1/executions/{execution_id}/resume")
     async def resume_execution(execution_id: str, request: Request) -> dict[str, Any]:

@@ -1,23 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import type { SyntheticEvent } from "react";
 import { CheckCircle2, ExternalLink, FolderCog, Info, ShieldAlert, Sparkles } from "lucide-react";
-import { api } from "../api";
+import { api, fetchAgentInstructions, fetchAgentSkill } from "../api";
 import { useAppState } from "../AppState";
 import { Badge, Button, Card, Field, Notice, SectionHeader } from "../components/ui";
 
 export function SettingsView() {
   const app = useAppState();
-  const [worktreeRoot, setWorktreeRoot] = useState("");
-  const [protectedBranches, setProtectedBranches] = useState("");
+  const [worktreeRootOverride, setWorktreeRootOverride] = useState<string | null>(null);
+  const [protectedBranchesOverride, setProtectedBranchesOverride] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const catalog = app.agents;
-
-  useEffect(() => {
-    if (!app.settings) return;
-    setWorktreeRoot(app.settings.worktree_root);
-    setProtectedBranches(app.settings.protected_branches.join("\n"));
-  }, [app.settings]);
+  const worktreeRoot = worktreeRootOverride ?? app.settings?.worktree_root ?? "";
+  const protectedBranches = protectedBranchesOverride ?? app.settings?.protected_branches.join("\n") ?? "";
 
   const save = async () => {
     setSaving(true); setError(""); setMessage("");
@@ -27,6 +24,8 @@ export function SettingsView() {
         protected_branches: [...new Set(protectedBranches.split(/[\n,]/).map((item) => item.trim()).filter(Boolean))],
       });
       await app.refresh();
+      setWorktreeRootOverride(null);
+      setProtectedBranchesOverride(null);
       setMessage("Preferencias locales actualizadas.");
     } catch (caught) { setError(caught instanceof Error ? caught.message : "No se pudieron guardar los ajustes."); }
     finally { setSaving(false); }
@@ -42,21 +41,21 @@ export function SettingsView() {
       {error && <Notice tone="error" title="No se pudo guardar">{error}</Notice>}
       <div className="settings-grid">
         <Card className="settings-card"><div className="settings-card-title"><span><Sparkles size={16} /></span><div><p className="eyebrow">CODEX APP SERVER</p><h2>Conexión y modelo</h2></div></div>
-          <div className="settings-status-list"><SettingRow label="Estado" value={app.codex?.connected ? "Conectado" : "No disponible"} tone={app.codex?.connected ? "success" : "warning"} /><SettingRow label="Codex CLI" value={app.codex?.cli_version ?? "Sin lectura"} /><SettingRow label="App Server" value={app.codex?.server_version ?? app.codex?.protocol_version ?? "Sin versión"} /><SettingRow label="Autenticación ChatGPT" value={app.codex?.authentication.state ?? "No disponible"} tone={app.codex?.authentication.state === "authenticated" ? "success" : "warning"} /><SettingRow label="GPT-6 Luna" value={app.model?.available ? "Disponible" : app.model?.reason ?? "No confirmado"} tone={app.model?.available ? "success" : "warning"} /><SettingRow label="Tier solicitado" value={app.model?.available ? app.model.standard_tier_requested : "default / sin confirmación"} /></div>
+          <div className="settings-status-list"><SettingRow label="Estado" value={app.codex?.connected ? "Conectado" : "No disponible"} tone={app.codex?.connected ? "success" : "warning"} /><SettingRow label="Codex CLI" value={app.codex?.cli_version ?? "Sin lectura"} /><SettingRow label="App Server" value={app.codex?.server_version ?? app.codex?.protocol_version ?? "Sin versión"} /><SettingRow label="Autenticación ChatGPT" value={app.codex?.authentication.state === "authenticated" ? "Autenticado" : app.codex?.authentication.state ?? "No disponible"} tone={app.codex?.authentication.state === "authenticated" ? "success" : "warning"} /><SettingRow label="GPT-6 Luna" value={app.model?.available ? "Disponible" : app.model?.reason ?? "No confirmado"} tone={app.model?.available ? "success" : "warning"} /><SettingRow label="Tier solicitado" value={app.model?.available ? app.model.standard_tier_requested : "Estándar / sin confirmación"} /></div>
           <Notice tone="info" title="Inicio real deshabilitado">La interfaz no envía turnos al App Server. No modifica la configuración global de Codex.</Notice>
         </Card>
         <Card className="settings-card"><div className="settings-card-title"><span><FolderCog size={16} /></span><div><p className="eyebrow">PREFERENCIAS PERMITIDAS</p><h2>Directorios y ramas</h2></div></div>
-          <Field label="Raíz de worktrees" hint="El backend valida ruta absoluta, identidad y separación respecto al checkout."><input value={worktreeRoot} onChange={(event) => setWorktreeRoot(event.target.value)} /></Field>
-          <Field label="Ramas protegidas" hint="Una por línea. main y master permanecen protegidas."><textarea rows={4} value={protectedBranches} onChange={(event) => setProtectedBranches(event.target.value)} /></Field>
+          <Field label="Raíz de worktrees" hint="El backend valida ruta absoluta, identidad y separación respecto al checkout."><input value={worktreeRoot} onChange={(event) => setWorktreeRootOverride(event.target.value)} /></Field>
+          <Field label="Ramas protegidas" hint="Una por línea. main y master permanecen protegidas."><textarea rows={4} value={protectedBranches} onChange={(event) => setProtectedBranchesOverride(event.target.value)} /></Field>
           <Button variant="primary" onClick={() => void save()} disabled={saving || !worktreeRoot.trim()}>{saving ? "Guardando…" : "Guardar ajustes"}</Button>
         </Card>
         <Card className="settings-card settings-paths"><div className="settings-card-title"><span><Info size={16} /></span><div><p className="eyebrow">RUTAS LOCALES</p><h2>Configuración y datos</h2></div></div>
           <PathRow label="Datos Agent Studio" value={app.settings?.data_directory} /><PathRow label="Preferencias Agent Studio" value={app.settings?.config_directory} /><PathRow label="Configuración Codex (solo lectura)" value={app.settings?.codex_config_directory} /><PathRow label="Worktrees" value={app.settings?.worktree_root} />
         </Card>
         <Card className="settings-card"><div className="settings-card-title"><span><ShieldAlert size={16} /></span><div><p className="eyebrow">PERFILES DE AGENTES</p><h2>Capacidades verificadas</h2></div></div>
-          {profileRows.length ? <div className="agent-profile-list">{profileRows.map(([role, profile]) => <div className="agent-profile" key={role}><div className="agent-profile-heading"><strong>{role}</strong><Badge>{profile.default_sandbox}</Badge><Badge>{profile.approval_policy}</Badge></div><div className="skill-chips">{profile.allowed_skills.map((skill) => <code key={skill}>{skill}</code>)}</div></div>)}</div> : <p className="subtle-copy">El catálogo del backend no está disponible.</p>}
-          <div className="settings-meta"><span>Modelo <b>{catalog?.model ?? "gpt-6-luna"}</b></span><span>Servicio <b>{catalog?.service_tier ?? "default"}</b></span><span>Esfuerzos <b>{catalog?.supported_efforts.join(" · ") ?? "sin catálogo"}</b></span></div>
-          <div className="catalog-skills"><strong>Skills disponibles ({catalog?.skills.length ?? 0})</strong><div className="skill-chips">{catalog?.skills.map((skill) => <code key={skill}>{skill}</code>)}</div></div>
+          {profileRows.length ? <div className="agent-profile-list">{profileRows.map(([role, profile]) => <div className="agent-profile" key={role}><div className="agent-profile-heading"><strong>{role}</strong><Badge>{profile.default_sandbox}</Badge><Badge>{profile.approval_policy}</Badge></div><div className="skill-chips">{profile.allowed_skills.map((skill) => <code key={skill}>{skill}</code>)}</div><CatalogResourceDetails label={`Instrucciones · ${role}`} load={() => fetchAgentInstructions(role)} /></div>)}</div> : <p className="subtle-copy">El catálogo del backend no está disponible.</p>}
+          <div className="settings-meta"><span>Modelo <b>{catalog?.model ?? "gpt-6-luna"}</b></span><span>Servicio <b>{catalog?.service_tier === "default" ? "Estándar" : catalog?.service_tier ?? "sin catálogo"}</b></span><span>Esfuerzos <b>{catalog?.supported_efforts.join(" · ") ?? "sin catálogo"}</b></span></div>
+          <div className="catalog-skills"><strong>Skills disponibles ({catalog?.skills.length ?? 0})</strong><div className="skill-chips">{catalog?.skills.map((skill) => <code key={skill}>{skill}</code>)}</div>{catalog?.skills.map((skill) => <CatalogResourceDetails key={skill} label={skill} load={() => fetchAgentSkill(skill)} />)}</div>
           {catalog?.hooks && <Notice tone="info" title="Hooks">{catalog.hooks.detail}</Notice>}
         </Card>
         <Card className="settings-card settings-limitations"><div className="settings-card-title"><span><CheckCircle2 size={16} /></span><div><p className="eyebrow">CONTROLES Y LÍMITES</p><h2>Condiciones del runtime</h2></div></div>
@@ -74,4 +73,16 @@ function SettingRow({ label, value, tone = "neutral" }: { label: string; value: 
 }
 function PathRow({ label, value }: { label: string; value?: string }) {
   return <div className="path-row"><span>{label}</span><code>{value ?? "No disponible"}</code></div>;
+}
+
+function CatalogResourceDetails({ label, load }: { label: string; load: () => Promise<{ content: string; sha256?: string }> }) {
+  const [content, setContent] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const onToggle = (event: SyntheticEvent<HTMLDetailsElement>) => {
+    if (!event.currentTarget.open || content || loading) return;
+    setLoading(true); setError("");
+    void load().then((result) => setContent(result.content)).catch(() => setError("El recurso versionado no está disponible.")).finally(() => setLoading(false));
+  };
+  return <details className="catalog-resource" onToggle={onToggle}><summary>{label}</summary>{loading ? <p>Cargando instrucciones…</p> : error ? <p role="alert">{error}</p> : content ? <pre>{content}</pre> : null}</details>;
 }
