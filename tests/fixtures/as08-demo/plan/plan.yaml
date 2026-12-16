@@ -1,0 +1,61 @@
+schema_version: '1.0'
+project:
+  name: Tarea Clara
+  repository: local disposable task-list demo
+implementation:
+  id: as08-demo-task-list
+  title: Lista local de tareas
+  description: Aplicación CLI mínima con operaciones de tareas, filtros y persistencia JSON local.
+git:
+  base_branch: main
+  target_branch: feat/as08-demo-task-list
+  commit_per_milestone: true
+  auto_push: true
+  auto_merge: false
+defaults:
+  model: gpt-6-luna
+  reasoning:
+    orchestrator:
+      initial: medium
+      max: high
+    implementer:
+      initial: high
+      max: high
+    validator:
+      initial: high
+      max: high
+  max_correction_cycles: 1
+milestones:
+  - id: DEMO.01
+    title: Operaciones esenciales de tareas
+    specification: milestones/DEMO.01.md
+    depends_on: []
+    validation:
+      commands:
+        - id: acceptance-core
+          cwd: .
+          command: python3 -m unittest discover -s acceptance_tests -p test_core.py -v
+          required: true
+          timeout_seconds: 30
+    evidence:
+      test_results: true
+      implementation_report: true
+      validation_report: true
+      git_diff: true
+  - id: DEMO.02
+    title: Persistencia local y CLI
+    specification: milestones/DEMO.02.md
+    depends_on:
+      - DEMO.01
+    validation:
+      commands:
+        - id: acceptance-all
+          cwd: .
+          command: python3 -m unittest discover -s acceptance_tests -v
+          required: true
+          timeout_seconds: 60
+    evidence:
+      test_results: true
+      implementation_report: true
+      validation_report: true
+      git_diff: true

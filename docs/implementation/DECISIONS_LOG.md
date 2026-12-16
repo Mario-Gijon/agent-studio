@@ -266,3 +266,20 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - La exportación sanea sus copias de texto, conserva referencias relativas/hash y no cambia los datos internos de reconciliación. La detección de secretos es preventiva y las capturas requieren revisión visual.
 - Evidencia portable incluye procedencia, estado de captura, relación del árbol y huella; una captura sin árbol no representa validación vigente. Cuotas sintéticas y observaciones ausentes se etiquetan sin convertirlas en consumo real o cero.
 - Resultados y muestras se generan sin inferencia. AS.08, turnos reales y activación autónoma permanecen fuera de alcance.
+
+## AS.08A-D45 — Relación de pruebas y árboles de checkpoint
+
+- Un `tree_sha` igual al árbol validado se asocia a su checkpoint solo mediante identidad de hito y SHA/intent persistidos inequívocos. Los informes distinguen checkpoint validado, árbol validado sin commit inequívoco, árbol actual, histórico y no vinculado; no infieren que un tree histórico siga vigente.
+- Se corrige el caso residual AS.07.1 en que un check del árbol aprobado quedaba `unbound` después del checkpoint al no estar disponible el `milestone.tree_sha` activo. La regresión cubre también que ese checkpoint no aparezca como actual si el árbol vigente difiere.
+
+## AS.08A-D46 — Selección del runtime y aislamiento de UI E2E
+
+- El ejecutable de producción es el Codex CLI instalado fijado por el backend. Una variable de entorno no puede sustituirlo ni evitar las comprobaciones de versión. Las pruebas inyectan explícitamente un comando simulado.
+- Playwright usa puertos, API de simulación y caché Vite aislados; el origen temporal solo se habilita en la aplicación de prueba. Esto evita interferencia/captura de la UI local y preserva la política de producción.
+
+## AS.08A-D47 — Demo local y barrera de AS.08B
+
+- Se prepara un fixture v1 de dos hitos dependientes y pruebas objetivas, con repositorio temporal y remoto bare. Las implementaciones objetivo no forman parte del fixture y no se ejecutan inferencias durante AS.08A.
+- El inicio live público sigue bloqueado. La prueba nominal tendría como máximo 12 turnos por plan/ciclos, pero el supervisor no aplica un contador agregado que abarque sustituciones y reanudaciones. No se crea un bypass para compensarlo; sin un límite verificable, no se autoriza el inicio de AS.08B.
+- La propuesta de presupuesto usa ventanas `additional`, margen y reserva independientes, pero solo con lectura fresca y decisión humana posterior. Las observaciones de cuenta no se guardan en la documentación versionada; el presupuesto es compartido y no constituye un hard cap.
+- Riesgo cooperativo, observabilidad incompleta de procesos descendientes, confirmación de multi-agent por hilo, esfuerzo efectivo, y recuperación real de contexto/ownership siguen pendientes. No se aceptan en nombre del usuario.

@@ -1,8 +1,8 @@
 # Estado de implementación
 
-**Hito actual:** AS.07.1 — Corrección de informes, evidencias y trazabilidad
+**Hito actual:** AS.08A — Auditoría, correcciones y preparación de validación
 
-**Estado:** AS.07.1 implementado sobre la base `f6b1b129f718315b4fa2c14bbac55c0e1c7e8104`; `./scripts/check.sh` pasó con 270 pruebas backend, Ruff, TypeScript, Oxlint, 2 pruebas Vitest y build Vite; Playwright pasó 4 pruebas y los cuatro ZIP sintéticos superaron la auditoría y `unzip -t`. Revisión externa pendiente. No avanzar a AS.08. AS.03 conserva AC01/AC03 parciales; AS.05 AC03/AC05 esperan validación integral real. Ejecución autónoma real deshabilitada y no autorizada.
+**Estado:** AS.08A implementado y validado sobre la base revisada `3536a8e7bc242905f68132e59c394f3945ddc0bb`. `./scripts/check.sh` pasó con 275 pytest, Ruff, TypeScript, 2 Vitest y build; Playwright pasó 4/4 en entorno aislado. AS.08B no comenzó: 0 turnos reales; el inicio live general permanece bloqueado. Esperar revisión externa y autorización humana posterior. AS.03 conserva AC01/AC03 parciales; AS.05 AC03/AC05 y AS08-AC02/AC03/AC04 requieren validación integral real.
 
 **Rama:** `feat/agent-studio-mvp`
 
@@ -39,6 +39,7 @@
 - AS.07 corrige replay/recuperación del stream, frescura automática de cuotas, estados observables de roles, autorización revisable y parada definitiva confirmada. Añade catálogo versionado de instrucciones/skills, Playwright local acotado, evidencias por hito, informes deterministas, ZIP revisable y notificaciones Linux con deduplicación. Mario aprobó expresamente la presentación visual de AS.06; la distribución y paleta se conservaron.
 - Validación final AS.07: `./scripts/check.sh` exit 0 con **258 pruebas pytest**, Ruff, TypeScript, Oxlint, **2 pruebas Vitest**, build Vite y ambos diff checks; Oxlint tiene tres avisos no fatales de hooks/efectos. Playwright Chromium: **4 E2E pasaron**, incluidas desconexión/replay, descarga ZIP, consola/red y Chromium propio visible. Capturas sanitizadas en `/tmp/agent-studio-as07-evidence/`; ZIP sintéticos completos/pausados en `/tmp/agent-studio-as07-examples/`. Los fixtures usan cuota sintética, repositorio temporal y App Server simulado. Turnos reales nuevos: **0**.
 - AS.07.1 corrige asociación de pruebas por hito, trazabilidad de checkpoints/publicaciones, privacidad de los artefactos, vigencia de evidencias, legibilidad de informes y representación de cuotas desconocidas. `./scripts/check.sh` pasó con **270 pruebas** y Playwright con **4 E2E**; los ZIP completo, pausado, bloqueado y cancelado pasaron auditorías cruzadas, hashes y `unzip -t`. Detalle y AC01–AC07: [AS.07.1](AS.07.1.md). Ejemplos sintéticos fuera del repositorio en `~/Downloads/AgentStudio-AS07.1/`; turnos reales: **0**.
+- AS.08A corrigió la clasificación `unbound` de pruebas vinculadas a checkpoints verificados, eliminó el override ambiental del ejecutable Codex y aisló Playwright de la UI activa. `./scripts/check.sh` pasó con 275 pytest, Ruff, TypeScript, 2 Vitest y build; Playwright pasó 4/4. El plan de demo y matriz AS.08B están en [AS.08A](AS.08A.md) y [AS.08-TEST-PLAN](AS.08-TEST-PLAN.md). No se ha abierto una ruta live experimental ni se han iniciado turnos reales.
 
 - AS.03.1 corrige IDs de hitos, snapshots completos, gate de aprobación, concurrencia de escalados y revalidación de política. Resultados y límites individuales AS03-AC01–AC06 están en [AS.03.1.md](AS.03.1.md).
 - Consultas reales sin inferencia crearon tres sesiones efímeras distintas, una por rol; el servidor confirmó Luna, tier estándar, workspace, aprobación y sandbox. `hooks/list` fue compatible y vacío. No confirmó instrucciones, esfuerzo efectivo ni multi-agent por hilo; no hubo `turn/start`.
@@ -47,8 +48,7 @@
 
 ## Continuidad
 
-- Leer `AGENTS.md`, `README.md`, `docs/implementation/AS.01.1.md` y los documentos aprobados pertinentes antes del siguiente hito.
-- AS.03: base aceptada con AC01/AC03 parciales; riesgo cooperativo y procesos externos sin resolver. AS.04, AS.05.1 y revisión visual de AS.06 aceptados. AS.05 AC03/AC05 aún requieren validación integral real. AS.07 está implementado y comprobado localmente; esperar revisión externa antes de avanzar. No avanzar a AS.08. La validación integral real, incluida la continuidad/compactación bajo inferencia, sigue reservada a AS.08.
+- AS.03: base aceptada con AC01/AC03 parciales; riesgo cooperativo y procesos externos sin resolver. AS.04, AS.05.1 y la revisión visual de AS.06 aceptados. AS.07/AS.07.1 aceptados externamente. AS.08A implementado; falta confirmar publicación y esperar revisión externa. No iniciar AS.08B ni AS.09. El inicio live general continúa bloqueado.
 - La fuente objetiva debe ser eventos, estados, respuestas de herramientas, Git y scripts. No gastar inferencia en documentación derivable. No declarar hitos completados por desaparición de una sesión.
 - Antes de cualquier activación live aún se requieren decisión humana sobre riesgo cooperativo, verificación de políticas reales, ownership/reconciliación de sesiones tras reinicio y validación integral de contexto. AS.07 no altera esta barrera; esperar revisión externa antes de AS.08.
 
