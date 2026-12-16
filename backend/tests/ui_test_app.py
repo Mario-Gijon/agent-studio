@@ -16,6 +16,8 @@ from typing import Any
 import yaml
 from fastapi import HTTPException, Request
 
+import agent_studio.api as api_module
+import agent_studio.local_security as local_security
 from agent_studio.api import create_app
 from agent_studio.codex.app_server import CodexAppServer, CodexUnavailableError
 from agent_studio.codex.executor import CodexRoleExecutor, RoleExecutionError
@@ -26,6 +28,12 @@ from agent_studio.projects.registry import SettingsService
 ROOT = Path(tempfile.mkdtemp(prefix="agent-studio-ui-test-"))
 DATA_HOME = ROOT / "xdg-data"
 CONFIG_HOME = ROOT / "xdg-config"
+_ui_port = os.environ.get("AGENT_STUDIO_E2E_UI_PORT", "5174")
+if not _ui_port.isdecimal() or not 1024 <= int(_ui_port) <= 65535:
+    raise RuntimeError("E2E UI port must be an unprivileged TCP port")
+_test_ui_origin = f"http://127.0.0.1:{_ui_port}"
+local_security.ALLOWED_UI_ORIGINS = local_security.ALLOWED_UI_ORIGINS | {_test_ui_origin}
+api_module.ALLOWED_UI_ORIGINS = local_security.ALLOWED_UI_ORIGINS
 os.environ["XDG_DATA_HOME"] = str(DATA_HOME)
 os.environ["XDG_CONFIG_HOME"] = str(CONFIG_HOME)
 os.environ["AGENT_STUDIO_TEST_STATE_FILE"] = str(ROOT / "simulator-threads.json")

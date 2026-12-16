@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config'
 
 // https://vite.dev/config/
 export default defineConfig({
+  cacheDir: process.env.AGENT_STUDIO_E2E_VITE_CACHE_DIR || undefined,
   plugins: [react(), tailwindcss()],
   server: {
     host: '127.0.0.1',

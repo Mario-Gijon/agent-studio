@@ -18,7 +18,7 @@ test("the isolated interface supports the full supervised flow without a real tu
   const networkErrors: string[] = [];
   let intentionallyOffline = false;
   let intentionalOfflineConsoleUntil = 0;
-  let expectedBlockedSimulation = false;
+  let expectedBlockedExecutionId: string | undefined;
   let expectedBlockedConflicts = 0;
   let streamRoute: WebSocketRoute | undefined;
   page.on("console", (message) => {
@@ -31,8 +31,8 @@ test("the isolated interface supports the full supervised flow without a real tu
   });
   page.on("response", (response) => {
     if (
-      expectedBlockedSimulation &&
-      /\/api\/v1\/test\/executions\/[^/]+\/simulate$/.test(response.url()) &&
+      expectedBlockedExecutionId &&
+      response.url().endsWith(`/api/v1/test/executions/${expectedBlockedExecutionId}/simulate`) &&
       response.status() === 409
     ) expectedBlockedConflicts += 1;
   });
@@ -331,14 +331,14 @@ test("the isolated interface supports the full supervised flow without a real tu
   await expect(page).toHaveURL(/#\/ejecucion\//, { timeout: 30_000 });
   const blockedExecutionId = new URL(page.url()).hash.split("/").at(-1) ?? "";
   await expect(page.getByRole("button", { name: "Iniciar simulación" })).toBeEnabled();
-  expectedBlockedSimulation = true;
+  expectedBlockedExecutionId = blockedExecutionId;
   await page.getByRole("button", { name: "Iniciar simulación" }).click();
   await expect.poll(async () => {
     const response = await request.get(`http://127.0.0.1:8001/api/v1/test/executions/${blockedExecutionId}/snapshot`);
     if (!response.ok()) return "unavailable";
     return ((await response.json()) as { state: string }).state;
   }, { timeout: 60_000 }).toBe("BLOCKED");
-  expectedBlockedSimulation = false;
+  expectedBlockedExecutionId = undefined;
   await expect(page.getByText("Bloqueada", { exact: true })).toBeVisible({ timeout: 20_000 });
   await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
   await expect(page.getByText("Parciales · BLOCKED")).toBeVisible();
