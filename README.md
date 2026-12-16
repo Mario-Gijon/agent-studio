@@ -22,7 +22,7 @@ npm --prefix frontend ci
 ./scripts/dev.sh
 ```
 
-The API binds to `127.0.0.1:8000`; Vite uses the first free port starting at `127.0.0.1:5173` and proxies `/api` requests to the API. Press Ctrl-C to stop both services.
+The API binds to `127.0.0.1:8000`; Vite binds to `127.0.0.1:5173` and proxies `/api` requests to the API. If that port is occupied, choose a local port with `AGENT_STUDIO_UI_PORT=5174 ./scripts/dev.sh`. Press Ctrl-C to stop both services.
 
 Alternatively, run them in separate terminals:
 
@@ -34,7 +34,7 @@ uv run --project backend uvicorn agent_studio.main:app --host 127.0.0.1 --port 8
 npm --prefix frontend run dev -- --host 127.0.0.1
 ```
 
-Open <http://127.0.0.1:5173>. `GET http://127.0.0.1:8000/health` reports backend health; `/api/v1/codex/status`, `/models`, and `/quotas` report live Codex state. If Codex is unavailable, the backend remains available and reports a disconnected state.
+Open <http://127.0.0.1:5173> (or the selected `AGENT_STUDIO_UI_PORT`). `GET http://127.0.0.1:8000/health` reports backend health; `/api/v1/codex/status`, `/models`, and `/quotas` report live Codex state. If Codex is unavailable, the backend remains available and reports a disconnected state.
 
 ## AS.02 project operations
 

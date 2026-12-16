@@ -50,4 +50,4 @@ La aplicación no habilita ejecución live ni cambia la configuración global de
 
 ## Arranque local
 
-Desde la raíz del proyecto: `uv sync --project backend --extra dev --locked`, `npm --prefix frontend ci` y `./scripts/dev.sh`. La API usa `127.0.0.1:8000`; Vite usa normalmente `127.0.0.1:5173`. La comprobación de la UI normal es de diagnóstico; no inicia ejecuciones. Ctrl-C en el proceso de `dev.sh` detiene los servicios que inició.
+Desde la raíz del proyecto: `uv sync --project backend --extra dev --locked`, `npm --prefix frontend ci` y `./scripts/dev.sh`. La API usa `127.0.0.1:8000`; Vite usa `127.0.0.1:5173` por defecto. Si está ocupado, `AGENT_STUDIO_UI_PORT=5174 ./scripts/dev.sh` selecciona otro puerto local sin alterar el servicio existente. La comprobación de la UI normal es de diagnóstico; no inicia ejecuciones. Ctrl-C en el proceso de `dev.sh` detiene los servicios que inició.
