@@ -28,6 +28,7 @@ import {
 } from "../api";
 import type { BudgetWindowConfig, CodexQuotas, ExecutionEvent, ExecutionState } from "../api/types";
 import { useAppState } from "../AppState";
+import { ExecutionResults } from "../components/ExecutionResults";
 import { formatDate, roleLabels, shortSha, statusLabels, statusTone } from "../lib/format";
 import { Badge, Button, Card, Field, Loading, Modal, Notice, SectionHeader } from "../components/ui";
 
@@ -297,7 +298,7 @@ export function ExecutionDetailView({ executionId }: { executionId: string }) {
             <ol className="execution-milestone-list">{execution.milestone_order.map((id) => {
               const milestone = execution.milestones[id] ?? {};
               const isComplete = execution.completed_milestones.includes(id);
-              return <li key={id} className={isComplete ? "milestone-complete" : id === execution.current_milestone ? "milestone-current" : ""}><span className="milestone-marker">{isComplete ? <CheckCircle2 size={15} /> : <span />}</span><div><div className="milestone-title-row"><strong>{String(milestone.title ?? id)}</strong><Badge tone={statusTone(String(milestone.state ?? "PENDING"))}>{String(milestone.state ?? "PENDING")}</Badge></div><small>{id}{Array.isArray(milestone.depends_on) && milestone.depends_on.length ? ` · depende de ${milestone.depends_on.join(", ")}` : " · sin dependencias"}</small>{Array.isArray(milestone.criteria) && <ul className="criteria-list">{milestone.criteria.map((criterion, index) => <li key={index}>{typeof criterion === "string" ? criterion : JSON.stringify(criterion)}</li>)}</ul>}</div></li>;
+              return <li key={id} className={isComplete ? "milestone-complete" : id === execution.current_milestone ? "milestone-current" : ""}><span className="milestone-marker">{isComplete ? <CheckCircle2 size={15} /> : <span />}</span><div><div className="milestone-title-row"><strong>{String(milestone.title ?? id)}</strong><Badge tone={statusTone(String(milestone.state ?? "PENDING"))}>{String(milestone.state ?? "PENDING")}</Badge></div><small>{id}{Array.isArray(milestone.depends_on) && milestone.depends_on.length ? ` · depende de ${milestone.depends_on.join(", ")}` : " · sin dependencias"}</small>{Array.isArray(milestone.criteria) && <ul className="criteria-list">{milestone.criteria.map((criterion, index) => <li key={index}>{typeof criterion === "string" ? criterion : JSON.stringify(criterion)}</li>)}</ul>}{typeof milestone.evidence_requirements === "object" && milestone.evidence_requirements !== null && Object.keys(milestone.evidence_requirements).length > 0 && <details className="continuity-details"><summary>Evidencia solicitada por el plan</summary><pre>{JSON.stringify(milestone.evidence_requirements, null, 2)}</pre><small>La configuración no autoriza por sí sola abrir URLs ni ejecutar comandos.</small></details>}</div></li>;
             })}</ol>
           </Card>
 
@@ -321,6 +322,7 @@ export function ExecutionDetailView({ executionId }: { executionId: string }) {
       <Card className="turn-ledger"><p className="eyebrow">TRAZABILIDAD DE TURNOS</p><h2>Intentos, pruebas y resultados</h2>{execution.role_turns.length ? <div className="table-scroll"><table><thead><tr><th>Rol</th><th>Tarea</th><th>Intento</th><th>Esfuerzo</th><th>Resultado</th><th>Duración</th><th>Origen</th></tr></thead><tbody>{execution.role_turns.map((turn, index) => <tr key={`${String(turn.thread_id ?? "thread")}-${String(turn.turn_id ?? turn.operation_id ?? index)}`}><td>{roleLabels[String(turn.role)] ?? String(turn.role)}</td><td>{String(turn.task_id ?? "—")}</td><td>{String(turn.attempt ?? "—")}</td><td>{String(turn.effort_requested ?? "—")} solicitado</td><td>{String(turn.status ?? turn.result_status ?? "—")}</td><td>{typeof turn.duration_ms === "number" ? `${Math.round(turn.duration_ms / 1000)} s` : "—"}</td><td>{String(turn.source ?? "—")}</td></tr>)}</tbody></table></div> : <p className="subtle-copy">Todavía no hay turnos registrados.</p>}
         {execution.checks.length > 0 && <div className="checks-grid">{execution.checks.map((check, index) => <div key={index}><strong>{String(check.command_id ?? check.id ?? "Validación")}</strong><Badge tone={check.exit_code === 0 ? "success" : "danger"}>{check.exit_code === 0 ? "Correcta" : `exit ${String(check.exit_code ?? "desconocido")}`}</Badge><small>{String(check.duration_ms ?? "—")} ms</small></div>)}</div>}
       </Card>
+      <ExecutionResults executionId={executionId} />
 
       <Modal open={budgetModal} title="Ampliar presupuesto" description="Una reautorización exige cuota vigente y mantiene el plan, permisos e interrupción actuales." onClose={() => !budgetRunning && setBudgetModal(false)}>
         <Notice tone="warning" title="Sin renovación automática">Se crearán dos propuestas ligadas a las ventanas actuales. Revisa y confirma esta autorización manual.</Notice>

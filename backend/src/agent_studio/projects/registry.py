@@ -60,20 +60,24 @@ def default_settings() -> dict[str, Any]:
         "schema_version": 1,
         "worktree_root": str(agent_data_dir() / "worktrees"),
         "protected_branches": ["main", "master"],
+        "notifications_enabled": True,
     }
 
 
 def validate_settings(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != {
-        "schema_version",
-        "worktree_root",
-        "protected_branches",
+    required = {"schema_version", "worktree_root", "protected_branches"}
+    if not isinstance(value, dict) or frozenset(value) not in {
+        frozenset(required),
+        frozenset(required | {"notifications_enabled"}),
     }:
         raise ValueError("invalid settings keys")
     root = value.get("worktree_root")
     protected = value.get("protected_branches")
+    notifications_enabled = value.get("notifications_enabled", True)
     if value.get("schema_version") != 1 or not isinstance(root, str):
         raise ValueError("invalid settings version or worktree root")
+    if not isinstance(notifications_enabled, bool):
+        raise ValueError("invalid notification preference")
     path = Path(root).expanduser()
     if not path.is_absolute():
         raise ValueError("worktree root must be absolute")
@@ -92,6 +96,7 @@ def validate_settings(value: Any) -> dict[str, Any]:
         "schema_version": 1,
         "worktree_root": str(path.resolve(strict=False)),
         "protected_branches": normalized_protected,
+        "notifications_enabled": notifications_enabled,
     }
 
 
@@ -336,6 +341,7 @@ class SettingsService:
         *,
         worktree_root: str | None = None,
         protected_branches: list[str] | None = None,
+        notifications_enabled: bool | None = None,
     ) -> dict[str, Any]:
         normalized_root: str | None = None
         if worktree_root is not None:
@@ -350,6 +356,8 @@ class SettingsService:
                 updated["worktree_root"] = normalized_root
             if protected_branches is not None:
                 updated["protected_branches"] = protected_branches
+            if notifications_enabled is not None:
+                updated["notifications_enabled"] = notifications_enabled
             return updated
 
         with self._policy_lock:

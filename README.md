@@ -1,6 +1,6 @@
 # Agent Studio
 
-Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. AS.05/AS.05.1 add the persisted execution supervisor, simulated and Codex role executors, and conservative recovery. AS.06 supplies the desktop-first GUI. Live autonomous execution remains hard-disabled pending the required human decision and verification.
+Agent Studio is a local application for supervising software implementation plans with Codex. AS.01/AS.01.1 establishes the diagnostic UI and supervised Codex runtime. AS.02 adds deterministic project, plan, and Git preparation contracts. AS.05/AS.05.1 add the persisted execution supervisor, simulated and Codex role executors, and conservative recovery. AS.06 supplies the desktop-first GUI, whose visual design Mario has approved. AS.07 adds reusable browser evidence, deterministic result reports/ZIP exports, and local desktop notifications. Live autonomous execution remains hard-disabled pending the required human decision and verification.
 
 ## Requirements
 
@@ -56,7 +56,11 @@ AS.05 persists execution proposals, authorization bindings, milestone/task trans
 
 ## AS.06 graphical interface
 
-The React/TypeScript interface provides Inicio, Proyectos, Historial, Ajustes and contextual preparation/execution detail views. It uses the local API for projects, plan import/validation, Git state, permissions, quotas, authorization, execution state and recovery; execution updates use an authenticated local WebSocket with snapshot/event reconciliation. Live execution remains visibly disabled. The backend exposes recoverable pause but no final stop operation; the UI explains that limitation. The isolated Playwright test application uses a temporary repository, bare remote, synthetic quotas and a simulated App Server; that test-only route is not registered by the normal API. See [AS.06.md](docs/implementation/AS.06.md).
+The React/TypeScript interface provides Inicio, Proyectos, Historial, Ajustes and contextual preparation/execution detail views. It uses the local API for projects, plan import/validation, Git state, permissions, quotas, authorization, execution state and recovery; execution updates use an authenticated local WebSocket with snapshot/event reconciliation. Live execution remains visibly disabled. The isolated Playwright test application uses a temporary repository, bare remote, synthetic quotas and a simulated App Server; that test-only route is not registered by the normal API. AS.06's approved layout and palette are preserved. See [AS.06.md](docs/implementation/AS.06.md).
+
+## AS.07 evidence and result exports
+
+AS.07 builds on the same React UI and backend persistence. It provides bounded local Playwright evidence for explicitly authorized loopback origins, milestone evidence metadata, objective evidence storage with integrity/freshness metadata, deterministic Markdown/JSON/CSV reports, and authenticated preview/download APIs for real result ZIPs. ZIP exports include partial states as well as completed runs and exclude raw logs and arbitrary local files. Linux notifications use `notify-send` without a shell and deduplicate persisted events. The isolated UI simulator uses temporary Git repositories and synthetic quotas; it never contacts the Codex runtime. See [AS.07.md](docs/implementation/AS.07.md) for tested scope and limitations.
 
 ## Checks
 
@@ -73,7 +77,7 @@ git diff --cached --check
 
 Automated protocol tests use a simulated App Server and do not consume inference quota. The diagnostic reads (`account/read`, `model/list`, `account/rateLimits/read`) also do not start turns.
 
-Frontend checks also include `npm --prefix frontend test:e2e` for isolated Chromium interaction and viewport evidence.
+Frontend checks also include `npm --prefix frontend run test:e2e` for isolated Chromium interaction, loss/replay checks and viewport evidence. The reusable browser command is `node frontend/tools/browser-evidence.mjs --url http://127.0.0.1:5174/ --authorized-origin http://127.0.0.1:5174 --output-dir /tmp/agent-studio-browser-evidence --allowed-output-root /tmp --viewports 1920x1080,1366x768,390x844 --screenshots true`; use only a loopback development URL and an output root chosen by the operator.
 
 ## Project notes
 
@@ -83,4 +87,4 @@ Frontend checks also include `npm --prefix frontend test:e2e` for isolated Chrom
 - Current progress: `docs/implementation/STATUS.md`
 - Implementation decisions: `docs/implementation/DECISIONS_LOG.md`
 
-AS.01, AS.02 and AS.04 remain accepted. AS.03 has AC01/AC03 partial. AS.05.1 was accepted for AS.06; AS.05 AC03/AC05 still await integral real validation. AS.06 is implemented and awaiting external review. Do not advance to AS.07. Live autonomous execution remains disabled pending a separate human risk decision and verification of the remaining AS.03 controls.
+AS.01, AS.02 and AS.04 remain accepted. AS.03 has AC01/AC03 partial. AS.05.1 and AS.06 visual design were accepted to continue; AS.05 AC03/AC05 still await integral real validation. AS.07 is the current authorized milestone; do not advance to AS.08 before external review. Live autonomous execution remains disabled pending a separate human risk decision and verification of the remaining AS.03 controls.

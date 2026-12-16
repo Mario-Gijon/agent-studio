@@ -15,6 +15,7 @@ import type {
   PlanSummary,
   Preparation,
   Project,
+  ResultManifest,
   TestEnvironment,
 } from "./api/types";
 
@@ -119,6 +120,26 @@ class AgentStudioApi {
     return this.request<T>(path, { method: "PATCH", body: JSON.stringify(body) }, true);
   }
 
+  async download(path: string, body?: unknown): Promise<Blob> {
+    const headers = new Headers({ Accept: "application/zip,application/octet-stream,text/plain" });
+    let init: RequestInit = { method: "GET", headers, credentials: "omit" };
+    if (body !== undefined) {
+      headers.set("Content-Type", "application/json");
+      headers.set("X-Agent-Studio-Token", await this.initialize());
+      init = { ...init, method: "POST", body: JSON.stringify(body) };
+    }
+    const response = await fetch(this.url(path), init);
+    if (!response.ok) {
+      let detail = "No se pudo recuperar el resultado.";
+      try {
+        const payload = (await response.json()) as { detail?: string };
+        if (typeof payload.detail === "string") detail = payload.detail;
+      } catch { /* Keep binary error responses generic. */ }
+      throw new ApiRequestError(detail, response.status);
+    }
+    return response.blob();
+  }
+
   delete<T>(path: string): Promise<T> {
     return this.request<T>(path, { method: "DELETE" }, true);
   }
@@ -200,6 +221,20 @@ export const fetchPlanDetails = (projectId: string, snapshotId: string) =>
   api.get<PlanDetails>(`/api/v1/projects/${encodeURIComponent(projectId)}/plans/${encodeURIComponent(snapshotId)}`);
 export const fetchPreparation = (id: string) => api.get<Preparation>(`/api/v1/preparations/${encodeURIComponent(id)}`);
 export const fetchExecution = (id: string) => api.get<ExecutionState>(`/api/v1/executions/${encodeURIComponent(id)}`);
+export const fetchResultManifest = (id: string) => api.get<ResultManifest>(`/api/v1/executions/${encodeURIComponent(id)}/results/preview`);
+export const fetchResultReport = (id: string, name: string) => api.download(`/api/v1/executions/${encodeURIComponent(id)}/results/report/${encodeURIComponent(name)}`);
+export const fetchResultArtifact = (id: string, path: string) => api.download(`/api/v1/executions/${encodeURIComponent(id)}/results/files/${path.split("/").map(encodeURIComponent).join("/")}`);
+export const uploadExecutionEvidence = async (id: string, milestoneId: string, file: File) => api.post<Record<string, unknown>>(`/api/v1/executions/${encodeURIComponent(id)}/results/evidence`, {
+  milestone_id: milestoneId,
+  filename: file.name,
+  content_base64: await fileAsBase64(file),
+  evidence_type: file.type.startsWith("image/") ? "screenshot" : file.name.endsWith(".json") ? "browser_report" : "other",
+});
+export const exportExecutionResults = (id: string, preview: ResultManifest) => api.download(`/api/v1/executions/${encodeURIComponent(id)}/results/export`, {
+  revision: preview.revision,
+  generated_at: preview.generated_at,
+  manifest_sha256: preview.manifest_sha256,
+});
 export const fetchExecutionEvents = (id: string, after = 0) =>
   api.get<{ events: ExecutionEvent[]; last_sequence: number; reconcile_required: boolean; state?: ExecutionState | null }>(
     `/api/v1/executions/${encodeURIComponent(id)}/events?after_sequence=${after}`,

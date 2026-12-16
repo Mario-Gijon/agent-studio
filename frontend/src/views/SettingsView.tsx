@@ -31,6 +31,16 @@ export function SettingsView() {
     finally { setSaving(false); }
   };
 
+  const toggleNotifications = async () => {
+    setSaving(true); setError(""); setMessage("");
+    try {
+      await api.patch("/api/v1/settings", { notifications_enabled: !app.settings?.notifications_enabled });
+      await app.refresh();
+      setMessage("Preferencia de notificaciones actualizada.");
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "No se pudo actualizar la preferencia."); }
+    finally { setSaving(false); }
+  };
+
   const profileRows = useMemo(() => Object.entries(catalog?.roles ?? {}), [catalog]);
 
   return (
@@ -52,6 +62,7 @@ export function SettingsView() {
         <Card className="settings-card settings-paths"><div className="settings-card-title"><span><Info size={16} /></span><div><p className="eyebrow">RUTAS LOCALES</p><h2>Configuración y datos</h2></div></div>
           <PathRow label="Datos Agent Studio" value={app.settings?.data_directory} /><PathRow label="Preferencias Agent Studio" value={app.settings?.config_directory} /><PathRow label="Configuración Codex (solo lectura)" value={app.settings?.codex_config_directory} /><PathRow label="Worktrees" value={app.settings?.worktree_root} />
         </Card>
+        <Card className="settings-card"><div className="settings-card-title"><span><Info size={16} /></span><div><p className="eyebrow">NOTIFICACIONES</p><h2>Escritorio Linux</h2></div></div><p>Los avisos se derivan de estados y eventos persistidos. Si notify-send no está disponible, el estado de ejecución no cambia.</p><SettingRow label="Notificaciones locales" value={app.settings?.notifications_enabled ? "Activadas" : "Desactivadas"} tone={app.settings?.notifications_enabled ? "success" : "neutral"} /><Button onClick={() => void toggleNotifications()} disabled={saving}>{app.settings?.notifications_enabled ? "Desactivar" : "Activar"}</Button></Card>
         <Card className="settings-card"><div className="settings-card-title"><span><ShieldAlert size={16} /></span><div><p className="eyebrow">PERFILES DE AGENTES</p><h2>Capacidades verificadas</h2></div></div>
           {profileRows.length ? <div className="agent-profile-list">{profileRows.map(([role, profile]) => <div className="agent-profile" key={role}><div className="agent-profile-heading"><strong>{role}</strong><Badge>{profile.default_sandbox}</Badge><Badge>{profile.approval_policy}</Badge></div><div className="skill-chips">{profile.allowed_skills.map((skill) => <code key={skill}>{skill}</code>)}</div><CatalogResourceDetails label={`Instrucciones · ${role}`} load={() => fetchAgentInstructions(role)} /></div>)}</div> : <p className="subtle-copy">El catálogo del backend no está disponible.</p>}
           <div className="settings-meta"><span>Modelo <b>{catalog?.model ?? "gpt-6-luna"}</b></span><span>Servicio <b>{catalog?.service_tier === "default" ? "Estándar" : catalog?.service_tier ?? "sin catálogo"}</b></span><span>Esfuerzos <b>{catalog?.supported_efforts.join(" · ") ?? "sin catálogo"}</b></span></div>

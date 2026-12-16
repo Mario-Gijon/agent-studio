@@ -250,3 +250,11 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - La revisión final muestra el conjunto de autorización por hito y liga la confirmación a los valores revisados. Las autorizaciones parciales se consultan y se muestran sin repetir automáticamente efectos Git.
 - `Detener definitivamente` cierra admisión y solicita al supervisor presupuestario cerrar el trabajo propio. Solo registra `CANCELLED` si la interrupción e inactividad están confirmadas; de lo contrario persiste `BLOCKED` o `INTERRUPTION_UNCONFIRMED`, manteniendo el árbol y checkpoints.
 - Los cambios de usabilidad son locales: contraste y texto, etiqueta de título, traducciones naturales y consulta desplegable de perfiles/skills versionados. No cambian la distribución ni paleta aprobadas por Mario.
+
+## AS.07-D43 — Artefactos reproducibles y exportación revisable
+
+- Las pruebas de navegador y la herramienta CLI usan Chromium/contextos propios, origen loopback explícitamente autorizado, viewports allowlisted, límites de tiempo/salida y directorios validados. El modo visible solo abre su propio Chromium; no adopta un navegador personal.
+- Las evidencias son artefactos con identidad e integridad y se mantienen separadas del gate de aprobación. Las necesidades del manifiesto se propagan por hito, pero no autorizan URLs, comandos o capturas automáticamente.
+- Los informes se generan desde snapshots persistidos, referencias de resultados estructurados y hechos comprobados por Python/Git. El ZIP de una ejecución completa o parcial usa revisión y digest estables; sus archivos se enumeran antes de descargar y las capturas siguen requiriendo revisión humana.
+- Las notificaciones se deduplican por eventos/estado persistidos y usan un ejecutable local con argv controlado y timeout. Deshabilitar notificaciones o no tener `notify-send` no altera el estado de ejecución.
+- La API y UI de resultados no ejecutan inferencia. Las pruebas utilizan App Server simulado, cuotas sintéticas y repositorios temporales/bare; quedan pendientes la validación real integral y comprobar acceso a estas herramientas desde turnos Codex reales.

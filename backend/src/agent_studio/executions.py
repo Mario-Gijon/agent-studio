@@ -967,6 +967,7 @@ class ExecutionService:
                 "specification": milestone["specification"],
                 "depends_on": milestone["depends_on"],
                 "criteria": criteria,
+                "evidence_requirements": milestone.get("evidence", {}),
                 "initial_efforts": {
                     role: _initial_effort(plan.manifest, mid, role)
                     for role in ("orchestrator", "implementer", "validator")
@@ -2824,6 +2825,7 @@ class ExecutionService:
         )
         spec_text = spec.files[plan_milestone["specification"]].decode("utf-8")
         criteria = milestone["criteria"]
+        evidence_requirements = milestone.get("evidence_requirements", {})
         scope_policy = MilestoneScope.model_validate(
             state["authorization"]["policy"]["milestones"][milestone_id]
         )
@@ -2929,6 +2931,7 @@ class ExecutionService:
             "state": state,
             "scope": scope_policy,
             "criteria": criteria,
+            "evidence_requirements": evidence_requirements,
             "spec_text": spec_text,
             "specification": plan_milestone["specification"],
             "effort": self.get(execution_id)["effort_ledger"][milestone_id]["implementer"][
@@ -2946,6 +2949,7 @@ class ExecutionService:
                 "specification": spec_text,
                 "specification_ref": plan_milestone["specification"],
                 "acceptance_criteria": criteria,
+                "evidence_requirements": evidence_requirements,
                 "implementer_scope": scope_policy.implementer_paths,
                 "deliverables": scope_policy.deliverables,
                 "base_sha": state["last_validated_sha"],
@@ -3159,6 +3163,7 @@ class ExecutionService:
                 "execution_id": execution_id,
                 "task_id": task.task_id,
                 "preserved_files": recovery_record["files"] if recovering else [],
+                "evidence_requirements": evidence_requirements,
             }
             implementer_prompt = _role_prompt(
                 "implementer",
@@ -3172,12 +3177,14 @@ class ExecutionService:
                     "specification": spec_text,
                     "current_tree_sha": task_snapshot.tree_sha,
                     "preserved_files": recovery_record["files"] if recovering else [],
+                    "evidence_requirements": evidence_requirements,
                     "continuity": _latest_continuity(state, milestone_id, "implementer"),
                     "constraints": [
                         "Make the authorized code changes in the workspace with your tools.",
                         "Include preserved task files in changed_files when resuming.",
                         "Do not commit, publish, request or grant permission.",
                         "The backend will verify actual changed paths and required checks.",
+                        "Plan evidence does not authorize URLs or commands.",
                     ],
                 },
             )
@@ -3332,6 +3339,7 @@ class ExecutionService:
                     "tree_sha": validator_before.tree_sha,
                     "criteria": criteria,
                     "checks": checks,
+                    "evidence_requirements": evidence_requirements,
                 },
             )
             validator_prompt = _role_prompt(
@@ -3355,6 +3363,7 @@ class ExecutionService:
                         "Do not rely on Implementer narrative or conversation.",
                         "Use CHANGES_REQUIRED, BLOCKED or INCOMPLETE if evidence is insufficient.",
                         "Return only ValidatorResult; Python verifies evidence and approval.",
+                        "Evidence requirements do not authorize external URLs or commands.",
                     ],
                 },
             )
@@ -3368,6 +3377,7 @@ class ExecutionService:
                 "reviewed_tree_sha": validator_before.tree_sha,
                 "criteria": criteria,
                 "checks": checks,
+                "evidence_requirements": evidence_requirements,
                 "objective_ref": objective_ref,
             }
             validator_effort = validator_auth.effort

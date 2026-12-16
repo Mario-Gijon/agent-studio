@@ -2,7 +2,8 @@ import { expect, test, type WebSocketRoute } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
-const evidence = process.env.AS06_EVIDENCE_DIR ?? "/tmp/agent-studio-as06-evidence";
+const evidence = process.env.AS07_EVIDENCE_DIR ?? "/tmp/agent-studio-as07-evidence";
+const examples = process.env.AS07_EXAMPLES_DIR ?? "/tmp/agent-studio-as07-examples";
 
 async function assertNoHorizontalOverflow(page: import("@playwright/test").Page) {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
@@ -10,13 +11,18 @@ async function assertNoHorizontalOverflow(page: import("@playwright/test").Page)
 }
 
 test("the isolated interface supports the full supervised flow without a real turn", async ({ page, context, request }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   await mkdir(evidence, { recursive: true });
+  await mkdir(examples, { recursive: true });
   const consoleErrors: string[] = [];
   const networkErrors: string[] = [];
   let intentionallyOffline = false;
+  let intentionalOfflineConsoleUntil = 0;
   let streamRoute: WebSocketRoute | undefined;
-  page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+  page.on("console", (message) => {
+    const expectedOfflineFailure = intentionallyOffline || Date.now() < intentionalOfflineConsoleUntil;
+    if (message.type() === "error" && !expectedOfflineFailure) consoleErrors.push(message.text());
+  });
   page.on("pageerror", (error) => consoleErrors.push(error.message));
   page.on("requestfailed", (requestEvent) => {
     if (!intentionallyOffline) networkErrors.push(`${requestEvent.method()} ${requestEvent.url()}`);
@@ -55,8 +61,9 @@ test("the isolated interface supports the full supervised flow without a real tu
   expect(focusOutline).not.toBe("none");
   await page.keyboard.press("Tab");
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { name: "Proyectos" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Proyectos", exact: true })).toBeVisible();
   await page.getByLabel("Ruta local del repositorio").fill(environment.fixture_repo_path);
+  await page.getByLabel("Nombre visible").fill("Disposable UI test project");
   await page.getByRole("button", { name: "Añadir proyecto" }).click();
   await expect(page.getByText("Repositorio registrado sin mover ni modificar sus archivos.")).toBeVisible();
   await page.locator('input[aria-label="Seleccionar plan ZIP"]').setInputFiles(environment.fixture_plan_archive);
@@ -91,29 +98,47 @@ test("the isolated interface supports the full supervised flow without a real tu
   await page.setViewportSize({ width: 1366, height: 768 });
   await page.getByRole("button", { name: "Revisar propuesta" }).click();
   await expect(page.getByRole("heading", { name: "Revisa la autorización completa" })).toBeVisible();
-  await expect(page.getByText(/Presupuesto autorizado/)).toBeVisible();
+  await expect(page.getByText(/Autorización de presupuesto/)).toBeVisible();
+  await page.screenshot({ path: join(evidence, "authorization-review-1366x768.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoHorizontalOverflow(page);
+  await page.screenshot({ path: join(evidence, "authorization-review-390x844.png") });
+  await page.setViewportSize({ width: 1366, height: 768 });
   await page.getByRole("button", { name: "Autorizar configuración" }).click();
   await expect(page).toHaveURL(/#\/ejecucion\//, { timeout: 30_000 });
   const executionId = new URL(page.url()).hash.split("/").at(-1) ?? "";
   await expect(page.getByText("Preparada", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Inicio live deshabilitado" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Detener" })).toBeDisabled();
-  await expect(page.getByText(/La API actual no ofrece una operación de fin definitivo/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Detener" })).toBeEnabled();
 
-  await page.getByRole("button", { name: "Iniciar simulación" }).click();
-  await expect.poll(async () => {
-    const response = await request.get(`http://127.0.0.1:8001/api/v1/test/executions/${executionId}/snapshot`);
-    if (!response.ok()) return "unavailable";
-    return ((await response.json()) as { state: string }).state;
-  }, { timeout: 15_000 }).toBe("RUNNING");
-  await expect(page.getByText("En curso", { exact: true })).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator(".detail-facts > div").nth(1).locator("strong")).not.toHaveText("Sin hito activo", { timeout: 15_000 });
+  const screenshot = await page.screenshot({ fullPage: false });
+  const evidenceInput = page.locator('input[type="file"][accept*="image/png"]');
+  await evidenceInput.setInputFiles({
+    name: "paused-detail.png",
+    mimeType: "image/png",
+    buffer: screenshot,
+  });
+  await expect(page.getByText(/user_submitted/)).toBeVisible({ timeout: 10_000 });
+  await page.getByText("Evidencias por hito").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(evidence, "execution-evidence-gallery-1366x768.png") });
+
   const pauseResponse = page.waitForResponse((response) => response.url().endsWith(`/api/v1/executions/${executionId}/pause`) && response.request().method() === "POST");
   await page.getByRole("button", { name: "Pausar" }).click();
   const pauseResult = await pauseResponse;
+  if (!pauseResult.ok()) {
+    throw new Error(`Pause returned HTTP ${pauseResult.status()}: ${await pauseResult.text()}`);
+  }
   const pauseState = (await pauseResult.json()) as { state: string };
-  expect(["PAUSED", "INTERRUPTION_UNCONFIRMED"]).toContain(pauseState.state);
-  await expect(page.getByText(pauseState.state === "PAUSED" ? "Pausada" : "Parada sin confirmar", { exact: true })).toBeVisible({ timeout: 20_000 });
+  expect(pauseState.state).toBe("PAUSED");
+  await expect(page.getByText("Pausada", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
+  const pausedDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Descargar resultados" }).click();
+  const pausedArchive = await pausedDownload;
+  const pausedArchivePath = join(examples, "paused.zip");
+  await pausedArchive.saveAs(pausedArchivePath);
+  const pausedBytes = await import("node:fs/promises").then(({ readFile }) => readFile(pausedArchivePath));
+  expect([...pausedBytes.subarray(0, 2)]).toEqual([0x50, 0x4b]);
   const resumeButton = page.getByRole("button", { name: "Reanudar" });
   if (await resumeButton.isDisabled()) {
     await page.getByRole("button", { name: "Ampliar presupuesto" }).click();
@@ -125,16 +150,57 @@ test("the isolated interface supports the full supervised flow without a real tu
   await expect(page.getByText("Preparada", { exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole("button", { name: "Iniciar simulación" })).toBeEnabled();
   await page.getByRole("button", { name: "Iniciar simulación" }).click();
+  await expect.poll(async () => {
+    const response = await request.get(`http://127.0.0.1:8001/api/v1/test/executions/${executionId}/snapshot`);
+    if (!response.ok()) return "unavailable";
+    return ((await response.json()) as { state: string }).state;
+  }, { timeout: 15_000 }).toBe("RUNNING");
+  await expect(page.getByText("En curso", { exact: true })).toBeVisible({ timeout: 15_000 });
+  await page.screenshot({ path: join(evidence, "execution-active-1366x768.png") });
   await expect(page.getByText("Completada", { exact: true })).toBeVisible({ timeout: 60_000 });
   await expect(page.getByText("3 de 3 completados")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Roles" })).toBeVisible();
+  await expect(page.locator(".session-row").first()).toContainText(/Completado|Validando|Esperando/);
+  await page.locator(".session-row").first().scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(evidence, "execution-roles-and-budget-1366x768.png") });
   await expect(page.locator(".summary-list div").filter({ hasText: "Publicación" }).locator("dd")).toHaveText("VERIFIED");
   await expect(page.getByText("Eventos", { exact: true })).toBeVisible();
   await expect(page.getByText("publication · verified").first()).toBeVisible();
+  await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
+  await expect(page.getByText("Resultados completos")).toBeVisible();
+  await page.getByRole("heading", { name: "Resultados", exact: true }).scrollIntoViewIfNeeded();
+  const reportRow = page.locator(".result-report-list .result-report-row").filter({ hasText: "FINAL_REPORT.md" });
+  await reportRow.getByRole("button", { name: "Ver" }).click();
+  await expect(page.getByRole("dialog").locator(".result-text-preview")).toContainText("Estado final");
+  await page.screenshot({ path: join(evidence, "execution-report-preview-1366x768.png") });
+  await page.getByRole("button", { name: "Cerrar" }).click();
+  const evidenceRow = page.locator(".result-evidence-list .result-report-row").filter({ hasText: "paused-detail.png" });
+  await evidenceRow.getByRole("button", { name: "Ver" }).click();
+  await expect(page.getByRole("dialog").getByRole("img", { name: /Evidencia/ })).toBeVisible();
+  await page.screenshot({ path: join(evidence, "execution-image-preview-1366x768.png") });
+  await page.getByRole("button", { name: "Cerrar" }).click();
+  await page.screenshot({ path: join(evidence, "execution-results-complete-1366x768.png") });
+  const completedDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Descargar resultados" }).click();
+  const completedArchive = await completedDownload;
+  const completedArchivePath = join(examples, "completed.zip");
+  await completedArchive.saveAs(completedArchivePath);
+  const completedBytes = await import("node:fs/promises").then(({ readFile }) => readFile(completedArchivePath));
+  expect([...completedBytes.subarray(0, 2)]).toEqual([0x50, 0x4b]);
   await page.screenshot({ path: join(evidence, "execution-completed-1366x768.png") });
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.scrollTo(0, 0));
   await page.locator(".main-column").evaluate((element) => element.scrollTo(0, 0));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  await expect(page.locator(".topbar")).toBeVisible();
+  await expect(page.locator(".detail-hero")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Hitos y criterios" })).toBeVisible();
   await assertNoHorizontalOverflow(page);
-  await page.screenshot({ path: join(evidence, "execution-completed-390x844.png") });
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  const mobileExecutionCapture = await page.screenshot({ path: join(evidence, "execution-completed-390x844.png") });
+  expect(mobileExecutionCapture.byteLength).toBeGreaterThan(10_000);
   await page.setViewportSize({ width: 1366, height: 768 });
 
   await page.getByRole("link", { name: /Historial/ }).last().click();
@@ -161,6 +227,10 @@ test("the isolated interface supports the full supervised flow without a real tu
   await page.getByRole("link", { name: "Ajustes", exact: true }).last().click();
   await expect(page.getByRole("heading", { name: "Ajustes" })).toBeVisible();
   await expect(page.getByText("Skills disponibles (13)")).toBeVisible();
+  await page.locator("details.catalog-resource").filter({ hasText: "Instrucciones · Implementer" }).locator("summary").click();
+  await expect(page.locator("details.catalog-resource").filter({ hasText: "Instrucciones · Implementer" }).locator("pre")).toContainText("Implementer");
+  await page.locator("details.catalog-resource").filter({ hasText: "browser-testing" }).locator("summary").click();
+  await expect(page.locator("details.catalog-resource").filter({ hasText: "browser-testing" }).locator("pre")).toContainText("loopback");
   if (await page.getByRole("button", { name: "Cerrar aviso" }).isVisible()) {
     await page.getByRole("button", { name: "Cerrar aviso" }).click();
   }
@@ -180,10 +250,56 @@ test("the isolated interface supports the full supervised flow without a real tu
   await context.setOffline(true);
   await connectedStream?.close({ code: 1012, reason: "simulated network interruption" });
   await expect(page.getByText("Reconectando")).toBeVisible({ timeout: 10_000 });
+  const tokenResponse = await request.get("http://127.0.0.1:8001/api/v1/local-token", { headers: { Origin: "http://127.0.0.1:5174" } });
+  const token = (await tokenResponse.json() as { token: string }).token;
+  const injected = await request.post(`http://127.0.0.1:8001/api/v1/test/executions/${executionId}/append-events/5`, {
+    headers: { Origin: "http://127.0.0.1:5174", "X-Agent-Studio-Token": token },
+  });
+  expect(injected.ok()).toBeTruthy();
   await context.setOffline(false);
   intentionallyOffline = false;
+  intentionalOfflineConsoleUntil = Date.now() + 1_500;
   await expect(page.getByText("Eventos en directo")).toBeVisible({ timeout: 15_000 });
+  for (let ordinal = 1; ordinal <= 5; ordinal += 1) {
+    const row = page.locator(".event-timeline li").filter({ hasText: `ordinal":${ordinal}` });
+    await expect(row).toHaveCount(1, { timeout: 10_000 });
+  }
+  const replayRows = await page.locator(".event-timeline li").filter({ hasText: "test · replay event" }).allTextContents();
+  expect(replayRows).toHaveLength(5);
   await expect(page.getByRole("button", { name: "Inicio live deshabilitado" })).toBeDisabled();
+
+  const cancelledExecutionId = await prepareReadyExecution(page, "feat/ui-flow-cancel");
+  await expect(page.getByRole("button", { name: "Detener" })).toBeEnabled();
+  await page.getByRole("button", { name: "Detener" }).click();
+  await expect(page.getByRole("heading", { name: "Detener definitivamente" })).toBeVisible();
+  await page.screenshot({ path: join(evidence, "definitive-stop-confirmation-1366x768.png") });
+  await page.getByRole("button", { name: "Confirmar parada definitiva" }).click();
+  await expect(page.getByText("Cancelada", { exact: true })).toBeVisible({ timeout: 15_000 });
+  const cancellation = await request.get(`http://127.0.0.1:8001/api/v1/test/executions/${cancelledExecutionId}/snapshot`);
+  expect((await cancellation.json() as { state: string }).state).toBe("CANCELLED");
+
   expect(consoleErrors, consoleErrors.join("\n")).toEqual([]);
   expect(networkErrors.filter((item) => !item.includes("favicon")), networkErrors.join("\n")).toEqual([]);
 });
+
+async function prepareReadyExecution(page: import("@playwright/test").Page, branch: string) {
+  await page.getByRole("link", { name: /Proyectos/ }).last().click();
+  await page.getByRole("button", { name: /Disposable UI test project/ }).click();
+  await page.locator(".plan-list-item").filter({ hasText: "ui-simulated-flow" }).click();
+  await page.getByRole("button", { name: "Configurar ejecución" }).click();
+  await expect(page.getByRole("heading", { name: "Nueva ejecución" })).toBeVisible();
+  await page.getByLabel("Nueva rama de trabajo").fill(branch);
+  for (const [index, milestone] of ["sim.01", "sim.02", "sim.03"].entries()) {
+    const scope = page.locator(".scope-milestone").nth(index);
+    await scope.getByLabel("Rutas de escritura").fill("src");
+    await scope.getByLabel("Entregables").fill(`src/${milestone}.txt`);
+    await scope.getByLabel("Evidencia de Validator").fill(`tests/evidence/${milestone}.md`);
+  }
+  await page.getByLabel(/Autorizo checkpoints locales por hito/).check();
+  await page.getByRole("button", { name: "Revisar propuesta" }).click();
+  await expect(page.getByRole("heading", { name: "Revisa la autorización completa" })).toBeVisible();
+  await page.getByRole("button", { name: "Autorizar configuración" }).click();
+  await expect(page).toHaveURL(/#\/ejecucion\//, { timeout: 30_000 });
+  await expect(page.getByText("Preparada", { exact: true })).toBeVisible();
+  return new URL(page.url()).hash.split("/").at(-1) ?? "";
+}

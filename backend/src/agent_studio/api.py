@@ -6,8 +6,10 @@ import asyncio
 import base64
 import binascii
 import json
+import threading
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ from agent_studio.agents.configuration import (
 )
 from agent_studio.codex.app_server import CodexAppServer, CodexUnavailableError
 from agent_studio.codex.service import CodexDiagnostics
+from agent_studio.evidence import EvidenceError, EvidenceStore
 from agent_studio.executions import (
     AutonomyDisabledError,
     ExecutionError,
@@ -49,6 +52,7 @@ from agent_studio.local_security import (
     config_home,
     origin_is_allowed,
 )
+from agent_studio.notifications import NotificationDispatcher
 from agent_studio.plans.importer import (
     MAX_ARCHIVE_BYTES,
     MAX_SINGLE_FILE_BYTES,
@@ -69,6 +73,13 @@ from agent_studio.projects.registry import (
 from agent_studio.projects.service import PreparationError, PreparationService, ProjectPlanService
 from agent_studio.projects.state import OperationStore
 from agent_studio.quotas import BudgetPolicyError, QuotaSupervisor
+from agent_studio.results import (
+    REPORT_NAMES,
+    ResultsError,
+    build_reports,
+    create_zip,
+    preview_bundle,
+)
 from agent_studio.storage import StorageError
 
 ServerFactory = Callable[[], CodexAppServer]
@@ -136,6 +147,7 @@ class RecoveryRevert(StrictModel):
 class SettingsPatch(StrictModel):
     worktree_root: str | None = Field(default=None, max_length=4096)
     protected_branches: list[str] | None = Field(default=None, max_length=128)
+    notifications_enabled: bool | None = None
 
 
 class WindowBudgetRequest(StrictModel):
@@ -182,6 +194,24 @@ class ExecutionCancelRequest(StrictModel):
     reason: str = Field(default="user_cancelled", pattern=r"^user_cancelled$")
 
 
+class ResultsExportRequest(StrictModel):
+    revision: int = Field(ge=0)
+    generated_at: str = Field(min_length=20, max_length=64)
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class EvidenceUploadRequest(StrictModel):
+    milestone_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    filename: str = Field(min_length=1, max_length=160)
+    content_base64: str = Field(min_length=4, max_length=16 * 1024 * 1024)
+    evidence_type: str = Field(
+        pattern=r"^(screenshot|browser_report|test_result|implementation_report|validation_report|other)$"
+    )
+    task_id: str | None = Field(default=None, max_length=128)
+    attempt: int | None = Field(default=None, ge=1, le=100)
+    tree_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40,64}$")
+
+
 def create_app(
     server_factory: ServerFactory = CodexAppServer,
     *,
@@ -218,6 +248,10 @@ def create_app(
             codex_server=server,
         )
         app.state.executions = executions
+        app.state.evidence = EvidenceStore(executions.store)
+        app.state.result_export_slots = threading.BoundedSemaphore(2)
+        notifications = NotificationDispatcher(agent_data_dir() / "notifications.json")
+        app.state.notifications = notifications
         executions.recover_abandoned()
         server.session_registered_handler = quota.register_session
         server.turn_start_gate = quota.before_turn_start
@@ -239,8 +273,14 @@ def create_app(
         try:
             await quota.start()
             await executions.reconcile_startup()
+            notification_task = asyncio.create_task(
+                notifications.run(executions, settings, quota)
+            )
             yield
         finally:
+            if "notification_task" in locals():
+                notification_task.cancel()
+                await asyncio.gather(notification_task, return_exceptions=True)
             await quota.close()
             await server.close()
 
@@ -406,6 +446,141 @@ def create_app(
             raise HTTPException(status_code=404, detail="Execution was not found") from exc
         except ExecutionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def result_snapshot(execution_id: str, request: Request, generated_at: str | None = None):
+        try:
+            state, revision, events = request.app.state.executions.store.read_events_snapshot(
+                execution_id, 0
+            )
+            budget = {}
+            try:
+                budget = request.app.state.quotas.execution(execution_id)
+            except KeyError, BudgetPolicyError:
+                pass
+            structured_results = {
+                reference: request.app.state.executions.store.read_result(
+                    execution_id, reference
+                )
+                for row in state.get("role_turns", [])
+                if isinstance((reference := row.get("result_ref")), str)
+            }
+            timestamp = generated_at or datetime.now(UTC).isoformat()
+            files = build_reports(
+                state,
+                events,
+                generated_at=timestamp,
+                evidence_root=request.app.state.executions.store.root,
+                revision=revision,
+                budget=budget,
+                structured_results=structured_results,
+            )
+            return state, revision, timestamp, files, preview_bundle(files, revision, timestamp)
+        except (ExecutionError, StorageError, ResultsError, ValueError, KeyError) as exc:
+            raise HTTPException(
+                status_code=409, detail="Execution results need reconciliation"
+            ) from exc
+
+    @app.get("/api/v1/executions/{execution_id}/results/preview")
+    def preview_execution_results(execution_id: str, request: Request) -> dict[str, Any]:
+        _state, _revision, _timestamp, files, manifest = result_snapshot(execution_id, request)
+        evidence_index = json.loads(files["evidence-index.json"])
+        return {
+            **manifest,
+            "summary_preview": files["SUMMARY.md"].decode("utf-8"),
+            "complete": len(_state.get("completed_milestones", []))
+            == len(_state.get("milestone_order", [])),
+            "state": _state["state"],
+            "evidence_items": evidence_index.get("items", []),
+        }
+
+    @app.post("/api/v1/executions/{execution_id}/results/evidence", status_code=201)
+    def upload_execution_evidence(
+        execution_id: str, body: EvidenceUploadRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_mutation(request)
+        try:
+            return request.app.state.evidence.add(
+                execution_id,
+                milestone_id=body.milestone_id,
+                filename=body.filename,
+                content_base64=body.content_base64,
+                evidence_type=body.evidence_type,
+                role="user",
+                task_id=body.task_id,
+                attempt=body.attempt,
+                tree_sha=body.tree_sha,
+            )
+        except EvidenceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (ExecutionError, StorageError, KeyError) as exc:
+            raise HTTPException(
+                status_code=404, detail="Execution or milestone was not found"
+            ) from exc
+
+    @app.get("/api/v1/executions/{execution_id}/results/report/{report_name}")
+    def read_execution_report(execution_id: str, report_name: str, request: Request) -> Response:
+        if report_name not in REPORT_NAMES:
+            raise HTTPException(status_code=404, detail="Report was not found")
+        _state, _revision, _timestamp, files, _manifest = result_snapshot(execution_id, request)
+        return Response(
+            content=files[report_name],
+            media_type="text/csv" if report_name.endswith(".csv") else "text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'inline; filename="{report_name}"'},
+        )
+
+    @app.get("/api/v1/executions/{execution_id}/results/files/{artifact_path:path}")
+    def read_execution_artifact(
+        execution_id: str, artifact_path: str, request: Request
+    ) -> Response:
+        _state, _revision, _timestamp, files, _manifest = result_snapshot(execution_id, request)
+        content = files.get(artifact_path)
+        if content is None:
+            raise HTTPException(status_code=404, detail="Result artifact was not found")
+        media_type = (
+            "image/png"
+            if artifact_path.lower().endswith(".png")
+            else "image/jpeg"
+            if artifact_path.lower().endswith((".jpg", ".jpeg"))
+            else "image/webp"
+            if artifact_path.lower().endswith(".webp")
+            else "application/json"
+            if artifact_path.endswith(".json")
+            else "text/plain; charset=utf-8"
+        )
+        return Response(
+            content=content, media_type=media_type, headers={"X-Content-Type-Options": "nosniff"}
+        )
+
+    @app.post("/api/v1/executions/{execution_id}/results/export")
+    def export_execution_results(
+        execution_id: str, body: ResultsExportRequest, request: Request
+    ) -> Response:
+        _require_mutation(request)
+        slots = request.app.state.result_export_slots
+        if not slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=429, detail="Another result export is already in progress"
+            )
+        try:
+            _state, revision, timestamp, files, manifest = result_snapshot(
+                execution_id, request, body.generated_at
+            )
+            if revision != body.revision or manifest["manifest_sha256"] != body.manifest_sha256:
+                raise HTTPException(status_code=409, detail="Execution changed after result review")
+            payload = create_zip(files)
+        except ResultsError as exc:
+            raise HTTPException(
+                status_code=413, detail="Result bundle exceeds safe export limits"
+            ) from exc
+        finally:
+            slots.release()
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="agent-studio-{execution_id}.zip"'
+            },
+        )
 
     @app.get("/api/v1/executions")
     def list_executions(
@@ -757,6 +932,7 @@ def create_app(
             return request.app.state.settings.update(
                 worktree_root=body.worktree_root,
                 protected_branches=body.protected_branches,
+                notifications_enabled=body.notifications_enabled,
             )
         except ProjectError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

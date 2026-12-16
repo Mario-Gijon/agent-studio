@@ -387,6 +387,35 @@ h3 { margin: 0; color: #e7e7ec; font-size: 13px; font-weight: 590; }
 .finding-list > strong { font-size: 10px; }
 .finding-list > div { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); font-size: 10px; line-height: 1.4; }
 .continuity-details { border-top: 1px solid var(--border-subtle); padding-top: 8px; color: var(--muted); font-size: 10px; }
+.results-overview { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; color: var(--muted); font-size: 12px; }
+.results-overview small { flex-basis: 100%; }
+.results-actions, .result-export-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.result-report-list, .result-evidence-list { display: grid; gap: 5px; margin-top: 12px; }
+.result-evidence-list > strong { color: var(--muted); font-size: 12px; }
+.results-upload { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.results-upload select { max-width: 180px; }
+.result-report-row > span small { display: block; color: var(--muted); font-size: 11px; }
+.result-report-row { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border-subtle); }
+.result-report-row > span { min-width: 0; overflow-wrap: anywhere; flex: 1; font-size: 12px; }
+.result-report-row > small, .result-export-row > span { color: var(--muted); font-size: 11px; }
+.result-summary-preview, .catalog-resource { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.result-summary-preview summary, .catalog-resource summary { cursor: pointer; color: var(--text); }
+.result-archive-list { display: grid; gap: 7px; max-height: 260px; overflow: auto; margin: 10px 0; padding: 0; list-style: none; }
+.result-archive-list li { display: grid; gap: 3px; padding: 7px 9px; border-bottom: 1px solid var(--border-subtle); }
+.result-archive-list code { overflow-wrap: anywhere; color: var(--text); font-family: var(--mono); }
+.result-archive-list span { color: var(--muted); }
+.result-summary-preview pre, .catalog-resource pre, .result-text-preview { max-height: 60vh; overflow: auto; padding: 12px; color: var(--text); border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-subtle); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.result-image-preview { display: block; max-width: 100%; max-height: 70vh; margin: auto; object-fit: contain; }
+.catalog-resource { padding-top: 6px; border-top: 1px solid var(--border-subtle); }
+.catalog-resource pre { max-height: 320px; }
+.result-export-row { margin-top: 12px; }
+.result-export-row > span { max-width: 370px; }
+
+/* Small readability improvements approved for the existing layout. */
+:root { --muted: #b0b0ba; --subtle: #898994; }
+.mini-label { font-size: 11px; }
+.active-role-row, .budget-line, .history-row-main > p, .detail-identity p, .criteria-list,
+.finding-list > div, .continuity-details, .settings-row > span, .path-row > span { font-size: 12px; }
 .continuity-details summary { cursor: pointer; }
 .continuity-details pre { max-height: 220px; overflow: auto; color: #c5c5d0; font-size: 9px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .turn-ledger { display: grid; gap: 10px; }

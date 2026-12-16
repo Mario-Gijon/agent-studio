@@ -4,6 +4,7 @@ import { api } from "../api";
 import type { ExecutionState } from "../api/types";
 import { useAppState } from "../AppState";
 import { formatDate, shortSha, statusLabels, statusTone } from "../lib/format";
+import { ExecutionResults } from "../components/ExecutionResults";
 import { Badge, Button, Card, EmptyState, Field, Modal, Notice, SectionHeader } from "../components/ui";
 
 type RecoveryAction = { execution: ExecutionState; kind: "branch" | "revert"; sha: string } | null;
@@ -18,6 +19,7 @@ export function HistoryView() {
   const [branchName, setBranchName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [resultsExecutionId, setResultsExecutionId] = useState("");
 
   const stateOptions = useMemo(() => [...new Set(app.executions.map((item) => item.state))].sort(), [app.executions]);
   const filtered = useMemo(() => app.executions.filter((item) => {
@@ -71,7 +73,7 @@ export function HistoryView() {
           return <div className="history-row" key={execution.execution_id}>
             <div className="history-row-mark"><GitBranch size={16} /></div>
             <div className="history-row-main"><div className="history-title"><strong>{execution.plan.implementation_id}</strong><Badge tone={statusTone(execution.state)}>{statusLabels[execution.state] ?? execution.state}</Badge></div><p>{project?.name ?? execution.project_id} · <span className="mono">{execution.branch}</span> · {formatDate(execution.created_at)}</p><div className="history-row-meta"><span>{complete}/{total} hitos</span><span>SHA validado <code>{shortSha(execution.last_validated_sha)}</code></span><span>{checkpoints.length} checkpoints</span><span>Publicación: {published ? "remoto verificado" : String(publicationState ?? "pendiente")}</span></div>{execution.stop_reason && <small className="history-stop-reason"><AlertTriangle size={13} /> {execution.stop_reason}</small>}</div>
-            <div className="history-row-actions"><Button size="small" onClick={() => app.navigate(`#/ejecucion/${encodeURIComponent(execution.execution_id)}`)}>Detalle <ArrowUpRight size={14} /></Button>{allowedRecovery && <><Button size="small" onClick={() => { setRecovery({ execution, kind: "branch", sha: execution.last_validated_sha }); setBranchName(`recovery/${execution.plan.implementation_id}`); }} title="Crear rama nueva desde el último SHA validado"><GitBranch size={14} /> Rama</Button>{checkpoints.some((checkpoint) => typeof checkpoint.commit_sha === "string") && <Button size="small" onClick={() => { const latest = [...checkpoints].reverse().find((checkpoint) => typeof checkpoint.commit_sha === "string"); if (latest) setRecovery({ execution, kind: "revert", sha: String(latest.commit_sha) }); }} title="Elegir un checkpoint para revertir"><RotateCcw size={14} /> Revert</Button>}</>}</div>
+            <div className="history-row-actions"><Button size="small" onClick={() => app.navigate(`#/ejecucion/${encodeURIComponent(execution.execution_id)}`)}>Detalle <ArrowUpRight size={14} /></Button><Button size="small" onClick={() => setResultsExecutionId(execution.execution_id)}>Resultados</Button>{allowedRecovery && <><Button size="small" onClick={() => { setRecovery({ execution, kind: "branch", sha: execution.last_validated_sha }); setBranchName(`recovery/${execution.plan.implementation_id}`); }} title="Crear rama nueva desde el último SHA validado"><GitBranch size={14} /> Rama</Button>{checkpoints.some((checkpoint) => typeof checkpoint.commit_sha === "string") && <Button size="small" onClick={() => { const latest = [...checkpoints].reverse().find((checkpoint) => typeof checkpoint.commit_sha === "string"); if (latest) setRecovery({ execution, kind: "revert", sha: String(latest.commit_sha) }); }} title="Elegir un checkpoint para revertir"><RotateCcw size={14} /> Revert</Button>}</>}</div>
           </div>;
         })}</div> : <EmptyState title="No hay ejecuciones para estos filtros" message={app.executions.length ? "Prueba otros filtros o elimina la búsqueda." : "Las ejecuciones autorizadas aparecerán aquí con sus checkpoints y resultados."} action={!app.executions.length ? <Button variant="primary" onClick={() => app.navigate("#/nueva")}>Preparar ejecución</Button> : undefined} />}
       </Card>
@@ -83,6 +85,9 @@ export function HistoryView() {
           {recovery.kind === "revert" && <Field label="Checkpoint validado"><select aria-label="Checkpoint validado" value={recovery.sha} onChange={(event) => setRecovery({ ...recovery, sha: event.target.value })}>{recovery.execution.checkpoints.filter((checkpoint) => typeof checkpoint.commit_sha === "string").map((checkpoint) => <option value={String(checkpoint.commit_sha)} key={String(checkpoint.commit_sha)}>{String(checkpoint.milestone_id ?? "Hito")} · {shortSha(String(checkpoint.commit_sha))}</option>)}</select></Field>}
           <div className="modal-actions"><Button onClick={() => setRecovery(null)} disabled={busy}>Cancelar</Button><Button variant="primary" onClick={() => void recover()} disabled={busy}>{busy ? "Validando Git…" : recovery.kind === "branch" ? "Crear rama de recuperación" : "Crear revert explícito"}</Button></div>
         </>}
+      </Modal>
+      <Modal open={Boolean(resultsExecutionId)} title="Resultados de la ejecución" description="Informes parciales o completos y evidencias persistidas." onClose={() => setResultsExecutionId("")} wide>
+        {resultsExecutionId && <ExecutionResults executionId={resultsExecutionId} compact />}
       </Modal>
     </div>
   );

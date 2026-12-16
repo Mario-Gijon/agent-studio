@@ -235,3 +235,25 @@ def test_execution_snapshot(execution_id: str, request: Request) -> dict[str, An
         "role_turn_count": len(state["role_turns"]),
         "completed_milestones": state["completed_milestones"],
     }
+
+
+@app.post("/api/v1/test/executions/{execution_id}/append-events/{count}")
+def append_replay_fixture_events(
+    execution_id: str, count: int, request: Request
+) -> dict[str, int]:
+    """Append bounded durable events to exercise browser replay after disconnection."""
+    _authorize_test_mutation(request)
+    server = request.app.state.codex_server
+    if not server.protocol_simulation or not 1 <= count <= 16:
+        raise HTTPException(
+            status_code=423, detail="Only the isolated simulator can append replay fixtures"
+        )
+    store = request.app.state.executions.store
+    for ordinal in range(1, count + 1):
+        store.record(
+            execution_id,
+            "test.replay_event",
+            {"fixture": "simulated", "ordinal": ordinal},
+        )
+    _state, sequence = store.read_snapshot(execution_id)
+    return {"sequence": sequence, "event_count": count}

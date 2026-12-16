@@ -284,6 +284,34 @@ export type ExecutionState = {
   updated_at: string;
 };
 
+export type ResultManifest = {
+  revision: number;
+  generated_at: string;
+  manifest_sha256: string;
+  file_count: number;
+  total_size: number;
+  files: Array<{ path: string; size: number; sha256: string; kind: string }>;
+  summary_preview: string;
+  complete: boolean;
+  state: string;
+  evidence_items: Array<{
+    execution_id: string;
+    milestone_id: string;
+    task_id?: string | null;
+    attempt?: number | null;
+    role: string;
+    type: string;
+    path: string;
+    created_at: string;
+    tree_sha?: string | null;
+    result?: string | null;
+    source: string;
+    size: number;
+    sha256: string;
+    freshness: string;
+  }>;
+};
+
 export type ExecutionEvent = {
   schema_version: number;
   sequence: number;
@@ -313,6 +341,7 @@ export type AppSettings = {
   schema_version: number;
   worktree_root: string;
   protected_branches: string[];
+  notifications_enabled: boolean;
   config_directory: string;
   data_directory: string;
   codex_config_directory: string;

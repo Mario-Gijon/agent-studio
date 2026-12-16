@@ -131,6 +131,17 @@ def _plan(validation_command: str = "git diff --check") -> Any:
             "title": f"Simulation milestone {index}",
             "specification": spec_path,
             "depends_on": [previous] if previous else [],
+            "evidence": (
+                {
+                    "screenshots": {
+                        "enabled": True,
+                        "viewports": [{"width": 390, "height": 844}],
+                    },
+                    "console_errors": True,
+                }
+                if index == 1
+                else {}
+            ),
             "validation": {
                 "commands": [
                     {
@@ -268,6 +279,17 @@ def _protocol_server() -> CodexAppServer:
 def test_protocol_simulation_executor_rejects_regular_app_server() -> None:
     with pytest.raises(ValueError, match="requires a simulated App Server adapter"):
         CodexRoleExecutor(CodexAppServer(), evidence_mode="codex_protocol_simulation")
+
+
+def test_evidence_requirements_are_preserved_per_milestone(tmp_path: Path) -> None:
+    service, _quota, _prepared, _ids = _harness(tmp_path)
+    first = service.get("run.sim01")["milestones"]["SIM.01"]
+    second = service.get("run.sim01")["milestones"]["SIM.02"]
+    assert first["evidence_requirements"]["screenshots"]["viewports"] == [
+        {"width": 390, "height": 844}
+    ]
+    assert first["evidence_requirements"]["console_errors"] is True
+    assert second["evidence_requirements"] == {}
 
 
 def _approved_script(ids: list[str]) -> SimulationScript:
