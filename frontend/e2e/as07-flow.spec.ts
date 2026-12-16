@@ -18,6 +18,8 @@ test("the isolated interface supports the full supervised flow without a real tu
   const networkErrors: string[] = [];
   let intentionallyOffline = false;
   let intentionalOfflineConsoleUntil = 0;
+  let expectedBlockedSimulation = false;
+  let expectedBlockedConflicts = 0;
   let streamRoute: WebSocketRoute | undefined;
   page.on("console", (message) => {
     const expectedOfflineFailure = intentionallyOffline || Date.now() < intentionalOfflineConsoleUntil;
@@ -27,6 +29,13 @@ test("the isolated interface supports the full supervised flow without a real tu
   page.on("requestfailed", (requestEvent) => {
     if (!intentionallyOffline) networkErrors.push(`${requestEvent.method()} ${requestEvent.url()}`);
   });
+  page.on("response", (response) => {
+    if (
+      expectedBlockedSimulation &&
+      /\/api\/v1\/test\/executions\/[^/]+\/simulate$/.test(response.url()) &&
+      response.status() === 409
+    ) expectedBlockedConflicts += 1;
+  });
   await page.routeWebSocket(
     (url) => url.pathname.startsWith("/api/v1/executions/") && url.pathname.endsWith("/stream"),
     (route) => { streamRoute = route; route.connectToServer(); },
@@ -34,7 +43,7 @@ test("the isolated interface supports the full supervised flow without a real tu
 
   const environmentResponse = await request.get("http://127.0.0.1:8001/api/v1/test/environment");
   expect(environmentResponse.ok()).toBeTruthy();
-  const environment = await environmentResponse.json() as { fixture_repo_path: string; fixture_plan_archive: string; quota_data: string };
+  const environment = await environmentResponse.json() as { fixture_repo_path: string; fixture_plan_archive: string; fixture_blocked_plan_archive: string; quota_data: string };
   expect(environment.quota_data).toBe("synthetic");
 
   await page.goto("/");
@@ -111,17 +120,6 @@ test("the isolated interface supports the full supervised flow without a real tu
   await expect(page.getByRole("button", { name: "Inicio live deshabilitado" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Detener" })).toBeEnabled();
 
-  const screenshot = await page.screenshot({ fullPage: false });
-  const evidenceInput = page.locator('input[type="file"][accept*="image/png"]');
-  await evidenceInput.setInputFiles({
-    name: "paused-detail.png",
-    mimeType: "image/png",
-    buffer: screenshot,
-  });
-  await expect(page.getByText(/user_submitted/)).toBeVisible({ timeout: 10_000 });
-  await page.getByText("Evidencias por hito").scrollIntoViewIfNeeded();
-  await page.screenshot({ path: join(evidence, "execution-evidence-gallery-1366x768.png") });
-
   const pauseResponse = page.waitForResponse((response) => response.url().endsWith(`/api/v1/executions/${executionId}/pause`) && response.request().method() === "POST");
   await page.getByRole("button", { name: "Pausar" }).click();
   const pauseResult = await pauseResponse;
@@ -131,6 +129,25 @@ test("the isolated interface supports the full supervised flow without a real tu
   const pauseState = (await pauseResult.json()) as { state: string };
   expect(pauseState.state).toBe("PAUSED");
   await expect(page.getByText("Pausada", { exact: true })).toBeVisible({ timeout: 20_000 });
+  const screenshot = await page.screenshot({ fullPage: false });
+  const evidenceInput = page.locator('input[type="file"][accept*="image/png"]');
+  await evidenceInput.setInputFiles({
+    name: "paused-execution.png",
+    mimeType: "image/png",
+    buffer: screenshot,
+  });
+  await expect(page.getByText(/Simulada/)).toBeVisible({ timeout: 10_000 });
+  const evidencePreview = await request.get(
+    `http://127.0.0.1:8001/api/v1/executions/${executionId}/results/preview`,
+    { headers: { Origin: "http://127.0.0.1:5174" } },
+  );
+  expect(evidencePreview.ok()).toBeTruthy();
+  const pausedEvidence = (await evidencePreview.json() as { evidence_items: Array<Record<string, unknown>> }).evidence_items[0];
+  expect(pausedEvidence.captured_execution_state).toBe("PAUSED");
+  expect(pausedEvidence.tree_relationship).toBe("unbound");
+  expect(pausedEvidence.tree_matches_current).toBe(false);
+  await page.getByText("Evidencias por hito").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(evidence, "execution-evidence-gallery-1366x768.png") });
   await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
   const pausedDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Descargar resultados" }).click();
@@ -168,13 +185,23 @@ test("the isolated interface supports the full supervised flow without a real tu
   await expect(page.getByText("publication · verified").first()).toBeVisible();
   await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
   await expect(page.getByText("Resultados completos")).toBeVisible();
+  const completedEvidencePreview = await request.get(
+    `http://127.0.0.1:8001/api/v1/executions/${executionId}/results/preview`,
+    { headers: { Origin: "http://127.0.0.1:5174" } },
+  );
+  expect(completedEvidencePreview.ok()).toBeTruthy();
+  const historicalEvidence = (await completedEvidencePreview.json() as { evidence_items: Array<Record<string, unknown>> }).evidence_items[0];
+  expect(historicalEvidence.captured_execution_state).toBe("PAUSED");
+  expect(historicalEvidence.current_execution_state).toBe("COMPLETED");
+  expect(historicalEvidence.freshness).toBe("historical");
+  expect(historicalEvidence.tree_matches_current).toBe(false);
   await page.getByRole("heading", { name: "Resultados", exact: true }).scrollIntoViewIfNeeded();
   const reportRow = page.locator(".result-report-list .result-report-row").filter({ hasText: "FINAL_REPORT.md" });
   await reportRow.getByRole("button", { name: "Ver" }).click();
   await expect(page.getByRole("dialog").locator(".result-text-preview")).toContainText("Estado final");
   await page.screenshot({ path: join(evidence, "execution-report-preview-1366x768.png") });
   await page.getByRole("button", { name: "Cerrar" }).click();
-  const evidenceRow = page.locator(".result-evidence-list .result-report-row").filter({ hasText: "paused-detail.png" });
+  const evidenceRow = page.locator(".result-evidence-list .result-report-row").filter({ hasText: "paused-execution.png" });
   await evidenceRow.getByRole("button", { name: "Ver" }).click();
   await expect(page.getByRole("dialog").getByRole("img", { name: /Evidencia/ })).toBeVisible();
   await page.screenshot({ path: join(evidence, "execution-image-preview-1366x768.png") });
@@ -277,8 +304,53 @@ test("the isolated interface supports the full supervised flow without a real tu
   await expect(page.getByText("Cancelada", { exact: true })).toBeVisible({ timeout: 15_000 });
   const cancellation = await request.get(`http://127.0.0.1:8001/api/v1/test/executions/${cancelledExecutionId}/snapshot`);
   expect((await cancellation.json() as { state: string }).state).toBe("CANCELLED");
+  await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
+  await expect(page.getByText("Parciales · CANCELLED")).toBeVisible();
+  const cancelledDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Descargar resultados" }).click();
+  const cancelledArchive = await cancelledDownload;
+  await cancelledArchive.saveAs(join(examples, "cancelled.zip"));
 
-  expect(consoleErrors, consoleErrors.join("\n")).toEqual([]);
+  await page.getByRole("link", { name: /Proyectos/ }).last().click();
+  await page.getByRole("button", { name: /Disposable UI test project/ }).click();
+  await page.locator('input[aria-label="Seleccionar plan ZIP"]').setInputFiles(environment.fixture_blocked_plan_archive);
+  await expect(page.getByRole("heading", { name: "UI blocked flow" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Configurar ejecución" }).click();
+  await expect(page.getByRole("heading", { name: "Nueva ejecución" })).toBeVisible();
+  await page.getByLabel("Nueva rama de trabajo").fill("feat/ui-flow-blocked");
+  for (const [index, milestone] of ["sim.01", "sim.02", "sim.03"].entries()) {
+    const scope = page.locator(".scope-milestone").nth(index);
+    await scope.getByLabel("Rutas de escritura").fill("src");
+    await scope.getByLabel("Entregables").fill(`src/${milestone}.txt`);
+    await scope.getByLabel("Evidencia de Validator").fill(`tests/evidence/${milestone}.md`);
+  }
+  await page.getByLabel(/Autorizo checkpoints locales por hito/).check();
+  await page.getByRole("button", { name: "Revisar propuesta" }).click();
+  await expect(page.getByRole("heading", { name: "Revisa la autorización completa" })).toBeVisible();
+  await page.getByRole("button", { name: "Autorizar configuración" }).click();
+  await expect(page).toHaveURL(/#\/ejecucion\//, { timeout: 30_000 });
+  const blockedExecutionId = new URL(page.url()).hash.split("/").at(-1) ?? "";
+  await expect(page.getByRole("button", { name: "Iniciar simulación" })).toBeEnabled();
+  expectedBlockedSimulation = true;
+  await page.getByRole("button", { name: "Iniciar simulación" }).click();
+  await expect.poll(async () => {
+    const response = await request.get(`http://127.0.0.1:8001/api/v1/test/executions/${blockedExecutionId}/snapshot`);
+    if (!response.ok()) return "unavailable";
+    return ((await response.json()) as { state: string }).state;
+  }, { timeout: 60_000 }).toBe("BLOCKED");
+  expectedBlockedSimulation = false;
+  await expect(page.getByText("Bloqueada", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("button", { name: "Actualizar lista de resultados" }).click();
+  await expect(page.getByText("Parciales · BLOCKED")).toBeVisible();
+  const blockedDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Descargar resultados" }).click();
+  const blockedArchive = await blockedDownload;
+  await blockedArchive.saveAs(join(examples, "blocked.zip"));
+
+  const expectedConflictMessage = "Failed to load resource: the server responded with a status of 409 (Conflict)";
+  const conflictErrors = consoleErrors.filter((item) => item === expectedConflictMessage);
+  expect(conflictErrors).toHaveLength(expectedBlockedConflicts);
+  expect(consoleErrors.filter((item) => item !== expectedConflictMessage), consoleErrors.join("\n")).toEqual([]);
   expect(networkErrors.filter((item) => !item.includes("favicon")), networkErrors.join("\n")).toEqual([]);
 });
 

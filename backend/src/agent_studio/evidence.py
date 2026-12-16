@@ -68,7 +68,10 @@ def _validate_index(value: Any) -> dict[str, Any]:
     seen: set[str] = set()
     cleaned = []
     for item in items:
-        if not isinstance(item, dict) or set(item) != required:
+        if not isinstance(item, dict) or frozenset(item) not in {
+            frozenset(required),
+            frozenset(required | {"execution_state"}),
+        }:
             raise ValueError("evidence item fields are invalid")
         path = item.get("path")
         if not isinstance(path, str) or not _relative(path) or path in seen:
@@ -76,6 +79,14 @@ def _validate_index(value: Any) -> dict[str, Any]:
         seen.add(path)
         if item.get("type") not in ALLOWED_TYPES or item.get("role") not in ALLOWED_ROLES:
             raise ValueError("evidence classification is invalid")
+        if item.get("source") not in {
+            "user_submitted",
+            "synthetic",
+            "simulated",
+            "real",
+            "incomplete",
+        }:
+            raise ValueError("evidence provenance is invalid")
         if (
             not isinstance(item.get("size"), int)
             or not 1 <= item["size"] <= MAX_EVIDENCE_FILE_BYTES
@@ -104,6 +115,7 @@ def _validate_index(value: Any) -> dict[str, Any]:
                 "tree_sha",
                 "result",
                 "source",
+                "execution_state",
             )
         ):
             raise ValueError("evidence metadata is invalid")
@@ -134,10 +146,21 @@ class EvidenceStore:
             if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
                 raise EvidenceError("stored evidence integrity verification failed")
             current_tree = state["milestones"].get(item["milestone_id"], {}).get("tree_sha")
-            item["freshness"] = (
-                "stale"
-                if item["tree_sha"] and current_tree and item["tree_sha"] != current_tree
-                else "current_or_unbound"
+            captured = item.get("execution_state", "UNKNOWN")
+            if item["tree_sha"] and current_tree and item["tree_sha"] != current_tree:
+                freshness = "stale"
+            elif captured == "UNKNOWN":
+                freshness = "historical_context_unknown"
+            elif captured != state.get("state"):
+                freshness = "historical"
+            elif item["tree_sha"] is None:
+                freshness = "unbound"
+            else:
+                freshness = "current"
+            item["freshness"] = freshness
+            item["tree_relationship"] = "unbound" if item["tree_sha"] is None else "tree_bound"
+            item["tree_matches_current"] = bool(
+                item["tree_sha"] and current_tree and item["tree_sha"] == current_tree
             )
         return index["items"]
 
@@ -154,6 +177,7 @@ class EvidenceStore:
         attempt: int | None = None,
         tree_sha: str | None = None,
         result: str | None = None,
+        source: str = "user_submitted",
     ) -> dict[str, Any]:
         state = self.execution_store.read(execution_id)
         if milestone_id not in state["milestone_order"]:
@@ -164,6 +188,8 @@ class EvidenceStore:
             raise EvidenceError("evidence task is outside this execution")
         if role not in ALLOWED_ROLES or evidence_type not in ALLOWED_TYPES:
             raise EvidenceError("evidence classification is invalid")
+        if source not in {"user_submitted", "synthetic", "simulated", "real", "incomplete"}:
+            raise EvidenceError("evidence provenance is invalid")
         if attempt is not None and not 1 <= attempt <= 100:
             raise EvidenceError("evidence attempt is invalid")
         if tree_sha is not None and not re.fullmatch(r"[0-9a-f]{40,64}", tree_sha):
@@ -214,11 +240,13 @@ class EvidenceStore:
             "created_at": datetime.now(UTC).isoformat(),
             "tree_sha": tree_sha,
             "result": result[:160] if isinstance(result, str) else None,
-            "source": "user_submitted",
+            "source": source,
             "size": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
+            "execution_state": state.get("state", "UNKNOWN"),
         }
         try:
+
             def append_record(current: dict[str, Any]) -> dict[str, Any]:
                 current_items = current["items"]
                 if (
@@ -237,7 +265,12 @@ class EvidenceStore:
         except (StorageError, ValueError) as exc:
             destination.unlink(missing_ok=True)
             raise EvidenceError("evidence index could not be updated") from exc
-        return {**record, "freshness": "current_or_unbound"}
+        freshness = "unbound" if tree_sha is None else "current"
+        return {
+            **record,
+            "freshness": freshness,
+            "tree_relationship": "unbound" if tree_sha is None else "tree_bound",
+        }
 
     def _folder(self, execution_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", execution_id):

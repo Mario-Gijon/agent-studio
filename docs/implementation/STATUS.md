@@ -1,14 +1,16 @@
 # Estado de implementación
 
-**Hito actual:** AS.07 — Evidencias, informes, notificaciones y consolidación UI
+**Hito actual:** AS.07.1 — Corrección de informes, evidencias y trazabilidad
 
-**Estado:** AS.01, AS.02, AS.04, AS.05.1 y aprobación visual de AS.06 aceptados para continuar. AS.03 conserva AC01/AC03 parciales; AS.05 AC03/AC05 esperan validación integral real. AS.07 implementado y comprobado localmente; revisión externa pendiente. Ejecución autónoma real deshabilitada y no autorizada.
+**Estado:** AS.07.1 implementado sobre la base `f6b1b129f718315b4fa2c14bbac55c0e1c7e8104`; `./scripts/check.sh` pasó con 270 pruebas backend, Ruff, TypeScript, Oxlint, 2 pruebas Vitest y build Vite; Playwright pasó 4 pruebas y los cuatro ZIP sintéticos superaron la auditoría y `unzip -t`. Revisión externa pendiente. No avanzar a AS.08. AS.03 conserva AC01/AC03 parciales; AS.05 AC03/AC05 esperan validación integral real. Ejecución autónoma real deshabilitada y no autorizada.
 
 **Rama:** `feat/agent-studio-mvp`
 
 **SHA revisado de entrada para AS.06:** `87f710429ff60356fd117ede4504411a651a2b31`
 
 **SHA revisado de entrada para AS.07:** `e0c17230b68c8c0ef7d163fc38dc0b32e50fd504`
+
+**SHA revisado de entrada para AS.07.1:** `f6b1b129f718315b4fa2c14bbac55c0e1c7e8104`
 
 **Corrección de publicación previa, commit separado:** `f5b187f`
 
@@ -36,6 +38,7 @@
 - Validación final AS.06: `./scripts/check.sh` exit 0 con **238 pruebas backend**, Ruff, TypeScript, oxlint, **2 pruebas Vitest**, build Vite y ambos diff checks. Oxlint termina con avisos de hooks/efectos, sin errores. `npm --prefix frontend run test:e2e -- --grep 'full supervised flow'`: **1 passed**; Chromium comprobó interacción completa, navegación por teclado, foco visible, consola/red y overflow en los tres tamaños, con capturas locales sanitizadas en `/tmp/agent-studio-as06-evidence/`.
 - AS.07 corrige replay/recuperación del stream, frescura automática de cuotas, estados observables de roles, autorización revisable y parada definitiva confirmada. Añade catálogo versionado de instrucciones/skills, Playwright local acotado, evidencias por hito, informes deterministas, ZIP revisable y notificaciones Linux con deduplicación. Mario aprobó expresamente la presentación visual de AS.06; la distribución y paleta se conservaron.
 - Validación final AS.07: `./scripts/check.sh` exit 0 con **258 pruebas pytest**, Ruff, TypeScript, Oxlint, **2 pruebas Vitest**, build Vite y ambos diff checks; Oxlint tiene tres avisos no fatales de hooks/efectos. Playwright Chromium: **4 E2E pasaron**, incluidas desconexión/replay, descarga ZIP, consola/red y Chromium propio visible. Capturas sanitizadas en `/tmp/agent-studio-as07-evidence/`; ZIP sintéticos completos/pausados en `/tmp/agent-studio-as07-examples/`. Los fixtures usan cuota sintética, repositorio temporal y App Server simulado. Turnos reales nuevos: **0**.
+- AS.07.1 corrige asociación de pruebas por hito, trazabilidad de checkpoints/publicaciones, privacidad de los artefactos, vigencia de evidencias, legibilidad de informes y representación de cuotas desconocidas. `./scripts/check.sh` pasó con **270 pruebas** y Playwright con **4 E2E**; los ZIP completo, pausado, bloqueado y cancelado pasaron auditorías cruzadas, hashes y `unzip -t`. Detalle y AC01–AC07: [AS.07.1](AS.07.1.md). Ejemplos sintéticos fuera del repositorio en `~/Downloads/AgentStudio-AS07.1/`; turnos reales: **0**.
 
 - AS.03.1 corrige IDs de hitos, snapshots completos, gate de aprobación, concurrencia de escalados y revalidación de política. Resultados y límites individuales AS03-AC01–AC06 están en [AS.03.1.md](AS.03.1.md).
 - Consultas reales sin inferencia crearon tres sesiones efímeras distintas, una por rol; el servidor confirmó Luna, tier estándar, workspace, aprobación y sandbox. `hooks/list` fue compatible y vacío. No confirmó instrucciones, esfuerzo efectivo ni multi-agent por hilo; no hubo `turn/start`.

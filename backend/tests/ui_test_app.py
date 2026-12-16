@@ -35,6 +35,7 @@ os.environ["AGENT_STUDIO_TEST_DELAY_SECONDS"] = "0.65"
 CHECKOUT = ROOT / "sample-repository"
 REMOTE = ROOT / "sample-remote.git"
 PLAN_ARCHIVE = ROOT / "sample-plan.zip"
+BLOCKED_PLAN_ARCHIVE = ROOT / "blocked-plan.zip"
 SIMULATOR = Path(__file__).parent / "fixtures" / "codex_app_server_0175_simulator.py"
 
 
@@ -132,6 +133,16 @@ def _make_fixture() -> tuple[str, str]:
     with zipfile.ZipFile(PLAN_ARCHIVE, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for relative, content in files.items():
             archive.writestr(relative, content)
+    blocked_files = dict(files)
+    blocked_manifest = yaml.safe_load(blocked_files["plan.yaml"])
+    blocked_manifest["implementation"]["id"] = "ui-blocked-flow"
+    blocked_manifest["implementation"]["title"] = "UI blocked flow"
+    blocked_manifest["milestones"][0]["validation"]["commands"][0]["command"] = "false"
+    blocked_files["plan.yaml"] = yaml.safe_dump(blocked_manifest, sort_keys=False).encode()
+    validate_files(blocked_files)
+    with zipfile.ZipFile(BLOCKED_PLAN_ARCHIVE, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for relative, content in blocked_files.items():
+            archive.writestr(relative, content)
     return validated.plan_hash
 
 
@@ -194,6 +205,7 @@ def test_environment() -> dict[str, Any]:
         "fixture_repo_path": str(CHECKOUT),
         "fixture_remote_path": str(REMOTE),
         "fixture_plan_archive": str(PLAN_ARCHIVE),
+        "fixture_blocked_plan_archive": str(BLOCKED_PLAN_ARCHIVE),
     }
 
 
@@ -238,9 +250,7 @@ def test_execution_snapshot(execution_id: str, request: Request) -> dict[str, An
 
 
 @app.post("/api/v1/test/executions/{execution_id}/append-events/{count}")
-def append_replay_fixture_events(
-    execution_id: str, count: int, request: Request
-) -> dict[str, int]:
+def append_replay_fixture_events(execution_id: str, count: int, request: Request) -> dict[str, int]:
     """Append bounded durable events to exercise browser replay after disconnection."""
     _authorize_test_mutation(request)
     server = request.app.state.codex_server

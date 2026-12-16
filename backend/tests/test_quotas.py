@@ -956,17 +956,18 @@ async def test_pause_consumption_is_recorded_once_and_archived_when_resuming(
         weekly_reset=resets["weekly"]["reset_epoch"],
     )
     await quota.refresh()
-    assert quota.execution("EX.01")["window_progress"]["five_hours"][
-        "cumulative_account_increment_points"
-    ] == 0
+    assert (
+        quota.execution("EX.01")["window_progress"]["five_hours"][
+            "cumulative_account_increment_points"
+        ]
+        == 0
+    )
 
     resumed = await quota.resume("EX.01")
     assert resumed["status"] == "READY"
     assert server.resumed == ["EX.01"]
     record = quota.execution("EX.01")
-    assert record["window_progress"]["five_hours"][
-        "cumulative_account_increment_points"
-    ] == 2
+    assert record["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 2
     assert len(record["authorizations"][0]["tracking"]["stop_cycles"]) == 1
     cycle = record["authorizations"][0]["tracking"]["stop_cycles"][0]
     assert cycle["interruption_confirmed"] is True
@@ -1000,12 +1001,8 @@ async def test_pause_consumption_at_threshold_is_preserved_and_blocks_resume(
     record = quota.execution("EX.01")
     assert record["status"] == "PAUSED"
     assert server.resumed == []
-    assert record["window_progress"]["five_hours"][
-        "cumulative_account_increment_points"
-    ] == 13
-    assert record["window_progress"]["weekly"][
-        "cumulative_account_increment_points"
-    ] == 8
+    assert record["window_progress"]["five_hours"]["cumulative_account_increment_points"] == 13
+    assert record["window_progress"]["weekly"]["cumulative_account_increment_points"] == 8
     assert {item["window"] for item in record["stop_causes"]} >= {
         "five_hours",
         "weekly",
@@ -1314,19 +1311,16 @@ async def test_reauthorization_archives_pause_balance_and_external_pause_usage(
         plan_hash="a" * 64,
         windows=_budget_config(five_limit=20, weekly_limit=15),
     )
-    updated = await quota.authorize_budget(
-        "EX.01", proposal["proposal_id"], proposal["digest"]
-    )
+    updated = await quota.authorize_budget("EX.01", proposal["proposal_id"], proposal["digest"])
 
     assert updated["status"] == "PAUSED"
     assert server.resumed == []
     old_tracking = updated["authorizations"][0]["tracking"]
-    assert old_tracking["latest_progress"]["five_hours"][
-        "cumulative_account_increment_points"
-    ] == 2
-    assert old_tracking["stop_cycles"][0]["final_snapshot"]["windows"]["five_hours"][
-        "used_percent"
-    ] == 10
+    assert old_tracking["latest_progress"]["five_hours"]["cumulative_account_increment_points"] == 2
+    assert (
+        old_tracking["stop_cycles"][0]["final_snapshot"]["windows"]["five_hours"]["used_percent"]
+        == 10
+    )
     with quota.usage_path.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     pause_rows = [row for row in rows if row["event"] == "account_consumption_during_pause"]
@@ -1672,3 +1666,37 @@ async def test_quota_snapshot_persistence_failure_closes_runtime_admission(tmp_p
 def _set_running(state: dict[str, Any]) -> dict[str, Any]:
     state["executions"]["EX.01"]["status"] = "RUNNING"
     return state
+
+
+def test_usage_history_export_is_filtered_to_one_execution(tmp_path: Path) -> None:
+    quota = QuotaSupervisor(FakeQuotaServer(), data_dir=tmp_path)
+    quota._append_usage_rows(
+        [
+            {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "execution_id": "EX.01",
+                "bucket": "codex",
+                "window": "weekly",
+                "used_percent": 20.0,
+                "reset_at": "2026-01-02T00:00:00Z",
+                "event": "sample",
+                "account_increment_observed": 0,
+                "state": "READY",
+            },
+            {
+                "timestamp": "2026-01-01T00:01:00Z",
+                "execution_id": "EX.02",
+                "bucket": "codex",
+                "window": "weekly",
+                "used_percent": 30.0,
+                "reset_at": "2026-01-02T00:00:00Z",
+                "event": "other_execution",
+                "account_increment_observed": 10,
+                "state": "READY",
+            },
+        ]
+    )
+    rows = quota.usage_history("EX.01")
+    assert len(rows) == 1
+    assert rows[0]["execution_id"] == "EX.01"
+    assert rows[0]["used_percent"] == "20.0"

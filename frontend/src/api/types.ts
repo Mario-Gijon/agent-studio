@@ -302,6 +302,7 @@ export type ResultManifest = {
     role: string;
     type: string;
     path: string;
+    display_name?: string;
     created_at: string;
     tree_sha?: string | null;
     result?: string | null;
@@ -309,6 +310,12 @@ export type ResultManifest = {
     size: number;
     sha256: string;
     freshness: string;
+    execution_state?: string;
+    captured_execution_state?: string;
+    current_execution_state?: string;
+    tree_relationship?: string;
+    tree_sha_current?: string | null;
+    tree_matches_current?: boolean;
   }>;
 };
 

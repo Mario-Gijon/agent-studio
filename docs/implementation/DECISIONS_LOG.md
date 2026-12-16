@@ -258,3 +258,11 @@ Las decisiones D07–D10 documentan la continuación AS.01.1 y sustituyen donde 
 - Los informes se generan desde snapshots persistidos, referencias de resultados estructurados y hechos comprobados por Python/Git. El ZIP de una ejecución completa o parcial usa revisión y digest estables; sus archivos se enumeran antes de descargar y las capturas siguen requiriendo revisión humana.
 - Las notificaciones se deduplican por eventos/estado persistidos y usan un ejecutable local con argv controlado y timeout. Deshabilitar notificaciones o no tener `notify-send` no altera el estado de ejecución.
 - La API y UI de resultados no ejecutan inferencia. Las pruebas utilizan App Server simulado, cuotas sintéticas y repositorios temporales/bare; quedan pendientes la validación real integral y comprobar acceso a estas herramientas desde turnos Codex reales.
+
+## AS.07.1-D44 — Trazabilidad coherente y exportación saneada
+
+- Los checks requieren asociación durable a hito; los registros históricos solo se asocian usando eventos compatibles y una fila única. Los informes general e individuales se derivan de la misma lista y conservan la relación con el tree SHA.
+- Un padre Git solo se exporta desde el checkpoint persistido o una intención exacta verificada; conflictos y ausencia se presentan como desconocidos. Resultado reconciliado y estado histórico de publicación son campos distintos.
+- La exportación sanea sus copias de texto, conserva referencias relativas/hash y no cambia los datos internos de reconciliación. La detección de secretos es preventiva y las capturas requieren revisión visual.
+- Evidencia portable incluye procedencia, estado de captura, relación del árbol y huella; una captura sin árbol no representa validación vigente. Cuotas sintéticas y observaciones ausentes se etiquetan sin convertirlas en consumo real o cero.
+- Resultados y muestras se generan sin inferencia. AS.08, turnos reales y activación autónoma permanecen fuera de alcance.

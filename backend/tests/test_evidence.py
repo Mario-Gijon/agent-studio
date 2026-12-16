@@ -45,7 +45,8 @@ def test_user_evidence_is_metadata_bound_integrity_checked_and_stale_after_tree_
     assert item["sha256"] == hashlib.sha256(data).hexdigest()
     assert item["source"] == "user_submitted"
     assert item["role"] == "user"
-    assert store.list("run.sample01")[0]["freshness"] == "current_or_unbound"
+    assert store.list("run.sample01")[0]["freshness"] == "historical_context_unknown"
+    assert store.list("run.sample01")[0]["tree_matches_current"] is True
     store.execution_store.state["milestones"]["AS.07.01"]["tree_sha"] = "b" * 40
     assert store.list("run.sample01")[0]["freshness"] == "stale"
     path = tmp_path / "run.sample01" / "results" / "evidence" / item["path"]

@@ -124,7 +124,12 @@ TASK_STATES = {
 }
 TASK_TRANSITIONS = {
     "AUTHORIZED": {
-        "IMPLEMENTING", "PAUSED", "BLOCKED", "FAILED", "CANCELLED", "INTERRUPTION_UNCONFIRMED"
+        "IMPLEMENTING",
+        "PAUSED",
+        "BLOCKED",
+        "FAILED",
+        "CANCELLED",
+        "INTERRUPTION_UNCONFIRMED",
     },
     "IMPLEMENTING": {
         "VALIDATING",
@@ -191,7 +196,12 @@ EXECUTION_TRANSITIONS = {
     },
     "STOPPING": {"PAUSED", "INTERRUPTION_UNCONFIRMED", "BLOCKED", "RECOVERY_REQUIRED", "CANCELLED"},
     "PAUSED": {
-        "READY", "RECOVERY_REQUIRED", "INTERRUPTION_UNCONFIRMED", "BLOCKED", "STOPPING", "CANCELLED"
+        "READY",
+        "RECOVERY_REQUIRED",
+        "INTERRUPTION_UNCONFIRMED",
+        "BLOCKED",
+        "STOPPING",
+        "CANCELLED",
     },
     "INTERRUPTION_UNCONFIRMED": {"RECOVERY_REQUIRED", "PAUSED", "BLOCKED", "STOPPING"},
     "RECOVERY_REQUIRED": {
@@ -627,9 +637,7 @@ class ExecutionStore:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise ExecutionError(
-                    "another Agent Studio execution supervisor is active"
-                ) from exc
+                raise ExecutionError("another Agent Studio execution supervisor is active") from exc
             yield
         finally:
             if fd is not None:
@@ -3627,6 +3635,12 @@ class ExecutionService:
             after = snapshot_worktree(self.git, workspace)
             if after.tree_sha != expected_tree_sha:
                 raise ExecutionError("validation command changed the reviewed worktree tree")
+            check_row = {
+                **evidence,
+                "milestone_id": milestone_id,
+                "tree_sha": expected_tree_sha,
+            }
+            recorded.append(evidence)
             if evidence["exit_code"] != 0 and command["required"]:
                 self.store.update(
                     execution_id,
@@ -3635,8 +3649,11 @@ class ExecutionService:
                         "milestone_id": milestone_id,
                         "command_id": command["id"],
                         "exit_code": evidence["exit_code"],
+                        "duration_ms": evidence["duration_ms"],
+                        "tree_sha": expected_tree_sha,
                     },
                     lambda current: (
+                        current["checks"].append(check_row),
                         _set_milestone_and_execution(
                             current, milestone_id, "FAILED", "BLOCKED", "required_validation_failed"
                         ),
@@ -3644,8 +3661,6 @@ class ExecutionService:
                     ),
                 )
                 raise ExecutionError("required validation command failed")
-            check_row = {**evidence, "tree_sha": expected_tree_sha}
-            recorded.append(evidence)
             self.store.update(
                 execution_id,
                 "validation.completed",
@@ -4620,6 +4635,7 @@ def _finish_checkpoint(
     tree_sha: str,
     operation_id: str,
 ) -> None:
+    parent_sha = None
     for intent in reversed(state["git_intents"]):
         if (
             intent.get("kind") == "checkpoint"
@@ -4629,8 +4645,17 @@ def _finish_checkpoint(
         ):
             intent["status"] = "verified"
             intent["commit_sha"] = checkpoint["commit_sha"]
+            parent_sha = intent.get("identity", {}).get("parent_sha")
             break
-    state["checkpoints"].append({"milestone_id": milestone_id, **checkpoint, "tree_sha": tree_sha})
+    state["checkpoints"].append(
+        {
+            "milestone_id": milestone_id,
+            **checkpoint,
+            "operation_id": operation_id,
+            "parent_sha": parent_sha,
+            "tree_sha": tree_sha,
+        }
+    )
     _complete_milestone(state, milestone_id, checkpoint["commit_sha"], checkpoint, tree_sha)
 
 

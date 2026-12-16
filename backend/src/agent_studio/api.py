@@ -273,9 +273,7 @@ def create_app(
         try:
             await quota.start()
             await executions.reconcile_startup()
-            notification_task = asyncio.create_task(
-                notifications.run(executions, settings, quota)
-            )
+            notification_task = asyncio.create_task(notifications.run(executions, settings, quota))
             yield
         finally:
             if "notification_task" in locals():
@@ -455,12 +453,11 @@ def create_app(
             budget = {}
             try:
                 budget = request.app.state.quotas.execution(execution_id)
+                budget["usage_rows"] = request.app.state.quotas.usage_history(execution_id)
             except KeyError, BudgetPolicyError:
                 pass
             structured_results = {
-                reference: request.app.state.executions.store.read_result(
-                    execution_id, reference
-                )
+                reference: request.app.state.executions.store.read_result(execution_id, reference)
                 for row in state.get("role_turns", [])
                 if isinstance((reference := row.get("result_ref")), str)
             }
@@ -490,6 +487,9 @@ def create_app(
             "complete": len(_state.get("completed_milestones", []))
             == len(_state.get("milestone_order", [])),
             "state": _state["state"],
+            # Use the same portable, bundle-relative names in the UI preview
+            # and ZIP. The artifact route serves only files rebuilt for this
+            # exact execution snapshot, so no private storage path is exposed.
             "evidence_items": evidence_index.get("items", []),
         }
 
@@ -509,6 +509,11 @@ def create_app(
                 task_id=body.task_id,
                 attempt=body.attempt,
                 tree_sha=body.tree_sha,
+                source=(
+                    "simulated"
+                    if getattr(request.app.state.codex_server, "protocol_simulation", False)
+                    else "user_submitted"
+                ),
             )
         except EvidenceError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

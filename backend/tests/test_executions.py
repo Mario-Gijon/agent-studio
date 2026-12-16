@@ -746,7 +746,18 @@ async def test_required_validation_failure_blocks_before_checkpoint(tmp_path: Pa
     script = _approved_script(ids)
     with pytest.raises(ExecutionError, match="required validation command failed"):
         await service.simulate("run.sim01", script)
-    assert service.get("run.sim01")["checkpoints"] == []
+    state = service.get("run.sim01")
+    assert state["checkpoints"] == []
+    assert len(state["checks"]) == 1
+    check = state["checks"][0]
+    assert check["milestone_id"] == ids[0]
+    assert check["command_id"] == "check-1"
+    assert check["exit_code"] != 0
+    assert check["duration_ms"] >= 0
+    failed_event = next(
+        event for event in service.events("run.sim01") if event["event"] == "validation.failed"
+    )
+    assert failed_event["details"]["tree_sha"] == check["tree_sha"]
 
 
 @pytest.mark.asyncio

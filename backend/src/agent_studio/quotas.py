@@ -1474,6 +1474,43 @@ class QuotaSupervisor:
             raise KeyError("execution budget was not found")
         return _public_execution(record)
 
+    def usage_history(self, execution_id: str) -> list[dict[str, str]]:
+        """Return only persisted usage observations owned by one execution."""
+        _validate_identity(execution_id, "execution")
+        try:
+            fd = os.open(
+                self.usage_path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise StorageError("quota usage history could not be read safely") from exc
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_size > MAX_USAGE_CSV_BYTES
+            ):
+                raise StorageError("quota usage history is invalid")
+            with os.fdopen(fd, "r", encoding="utf-8", newline="") as stream:
+                fd = -1
+                reader = csv.DictReader(stream)
+                if tuple(reader.fieldnames or ()) != USAGE_HEADER:
+                    raise StorageError("quota usage history schema is invalid")
+                rows = [
+                    {key: value or "" for key, value in row.items() if key in USAGE_HEADER}
+                    for row in reader
+                    if row.get("execution_id") == execution_id
+                ]
+                return rows[-2048:]
+        except (OSError, UnicodeError, csv.Error) as exc:
+            raise StorageError("quota usage history could not be parsed") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
     def register_session(self, session: Any) -> None:
         profile = getattr(session, "agent_profile", None)
         execution_id = getattr(profile, "execution_id", None)
@@ -1742,9 +1779,7 @@ class QuotaSupervisor:
             state["executions"][execution_id] = record
             return state
 
-        return _public_execution(
-            self.store.update(close)["executions"][execution_id]
-        )
+        return _public_execution(self.store.update(close)["executions"][execution_id])
 
     async def resume(self, execution_id: str) -> dict[str, Any]:
         current = await self.status(refresh_if_stale=True)
@@ -2369,14 +2404,11 @@ class QuotaSupervisor:
                 record = self.store.read()["executions"].get(execution_id)
             except StorageError:
                 return await self._emergency_stop_execution(execution_id, reason)
-            if (
-                isinstance(record, dict)
-                and (
-                    record.get("status") == "CLOSED"
-                    or (
-                        record.get("status") == "PAUSED"
-                        and record.get("interruption", {}).get("confirmed") is True
-                    )
+            if isinstance(record, dict) and (
+                record.get("status") == "CLOSED"
+                or (
+                    record.get("status") == "PAUSED"
+                    and record.get("interruption", {}).get("confirmed") is True
                 )
             ):
                 return _public_execution(record)
@@ -2683,9 +2715,7 @@ class QuotaSupervisor:
         def finish(state: dict[str, Any]) -> dict[str, Any]:
             current = state["executions"].get(execution_id)
             if isinstance(current, dict):
-                final_freshness = (
-                    "incomplete" if current.get("violations") else freshness
-                )
+                final_freshness = "incomplete" if current.get("violations") else freshness
                 final_state = (
                     "BLOCKED"
                     if current.get("violations") or current.get("status") == "BLOCKED"
@@ -2707,9 +2737,7 @@ class QuotaSupervisor:
                 )
                 balance["final_freshness"] = final_freshness
                 if owned_sessions_idle:
-                    balance["phase"] = (
-                        "FINAL" if final_freshness == "fresh" else "INCOMPLETE"
-                    )
+                    balance["phase"] = "FINAL" if final_freshness == "fresh" else "INCOMPLETE"
                     balance["attribution_closed_at"] = finished_at
                 else:
                     balance["phase"] = "STOPPING"
@@ -2718,9 +2746,7 @@ class QuotaSupervisor:
                 tracking = authorization["tracking"]
                 tracking["latest_progress"] = deepcopy(current["window_progress"])
                 if owned_sessions_idle:
-                    tracking["state"] = (
-                        "FINAL" if final_freshness == "fresh" else "INCOMPLETE"
-                    )
+                    tracking["state"] = "FINAL" if final_freshness == "fresh" else "INCOMPLETE"
                     tracking["finalized_at"] = finished_at
                     tracking["final_snapshot"] = deepcopy(final_snapshot)
                     tracking["final_balance_freshness"] = final_freshness
@@ -3046,9 +3072,7 @@ def _append_pause_stop_cause(
     )
     if duplicate:
         return False
-    record["stop_causes"].append(
-        {"timestamp": timestamp, "reason": reason, "window": window}
-    )
+    record["stop_causes"].append({"timestamp": timestamp, "reason": reason, "window": window})
     record["history"].append(
         {
             "timestamp": timestamp,
@@ -3077,8 +3101,10 @@ def _observe_paused_account_usage(
         quota = windows.get(name)
         rule = authorization["windows"].get(name)
         progress = record["window_progress"].get(name)
-        if not isinstance(quota, Mapping) or not isinstance(rule, Mapping) or not isinstance(
-            progress, dict
+        if (
+            not isinstance(quota, Mapping)
+            or not isinstance(rule, Mapping)
+            or not isinstance(progress, dict)
         ):
             raise BudgetPolicyError("quota window is incomplete while reconciling a pause")
         if quota.get("resets_at") != rule.get("baseline_resets_at"):
@@ -3136,9 +3162,7 @@ def _observe_paused_account_usage(
     return rows, blocked
 
 
-def _archive_stop_cycle(
-    record: Mapping[str, Any], authorization: dict[str, Any]
-) -> None:
+def _archive_stop_cycle(record: Mapping[str, Any], authorization: dict[str, Any]) -> None:
     balance = record.get("balance", {})
     tracking = authorization["tracking"]
     stopped_at = balance.get("stop_requested_at")
