@@ -15,6 +15,7 @@ from agent_studio.agents.configuration import (
 from agent_studio.agents.contracts import TaskRequest
 from agent_studio.codex.app_server import (
     CODEX_MODEL,
+    DEFAULT_COMMAND,
     STANDARD_SERVICE_TIER,
     CodexAppServer,
     CodexUnavailableError,
@@ -24,6 +25,18 @@ from agent_studio.codex.app_server import (
 )
 from agent_studio.codex.events import EventStreamInvalidatedError
 from agent_studio.codex.rpc import JsonRpcError, JsonRpcNotification, JsonRpcTimeoutError
+
+
+def test_ambient_environment_cannot_replace_the_codex_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CODEX_APP_SERVER_COMMAND", "/tmp/untrusted-runtime --listen stdio://")
+
+    server = CodexAppServer()
+
+    assert server.command == DEFAULT_COMMAND
+    assert "--disable" in server.command
+    assert "multi_agent_v2" in server.command
 
 
 class RecordingAppServer(CodexAppServer):

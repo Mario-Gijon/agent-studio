@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
-import shlex
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -182,8 +180,10 @@ class CodexAppServer:
         max_concurrent_turns: int = 2,
         turn_slot_timeout: float = 10.0,
     ) -> None:
-        override = os.environ.get("CODEX_APP_SERVER_COMMAND")
-        chosen = command or (tuple(shlex.split(override)) if override else DEFAULT_COMMAND)
+        # Production always starts the installed Codex CLI. Tests inject their
+        # transport command explicitly; an ambient environment variable must not
+        # silently replace the runtime or weaken protocol-version checks.
+        chosen = command or DEFAULT_COMMAND
         self.command = _with_delegation_disabled(chosen)
         if not self.command:
             raise ValueError("Codex App Server command must not be empty")

@@ -383,6 +383,36 @@ def test_historical_test_tree_is_never_reported_as_current_validation() -> None:
     assert "relación historical" in files["FINAL_REPORT.md"].decode()
 
 
+def test_test_tree_matching_validated_checkpoint_is_not_unbound_or_current() -> None:
+    execution = _execution()
+    milestone = execution["milestones"]["AS.07.01"]
+    milestone.pop("tree_sha")
+    milestone["validated_sha"] = "2" * 40
+    milestone["validated_tree_sha"] = "tree-a"
+    execution["checks"][0]["tree_sha"] = "tree-a"
+
+    result = json.loads(build_reports(execution, [])[
+        "milestones/AS.07.01/tests.json"
+    ])[0]
+
+    assert result["tree_relation"] == "validated_checkpoint"
+
+
+def test_historical_checkpoint_test_does_not_claim_current_tree() -> None:
+    execution = _execution()
+    milestone = execution["milestones"]["AS.07.01"]
+    milestone["tree_sha"] = "tree-current"
+    milestone["validated_sha"] = "2" * 40
+    milestone["validated_tree_sha"] = "tree-a"
+    execution["checks"][0]["tree_sha"] = "tree-a"
+
+    result = json.loads(build_reports(execution, [])[
+        "milestones/AS.07.01/tests.json"
+    ])[0]
+
+    assert result["tree_relation"] == "validated_checkpoint"
+
+
 def test_failed_validation_event_is_reported_as_failed_for_its_milestone() -> None:
     execution = _execution("BLOCKED")
     execution["checks"] = [

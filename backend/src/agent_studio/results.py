@@ -698,9 +698,9 @@ def _tests_for(state: dict[str, Any], milestone_id: str | None) -> list[dict[str
                 "evidence_ref",
             }
         }
-        milestone = state.get("milestones", {}).get(row.get("milestone_id"), {})
+        milestone_id_value = row.get("milestone_id")
+        milestone = state.get("milestones", {}).get(milestone_id_value, {})
         check_tree = row.get("tree_sha")
-        milestone_tree = milestone.get("tree_sha") if isinstance(milestone, dict) else None
         result["result_status"] = (
             "passed"
             if row.get("exit_code") == 0
@@ -708,15 +708,66 @@ def _tests_for(state: dict[str, Any], milestone_id: str | None) -> list[dict[str
             if isinstance(row.get("exit_code"), int)
             else "unknown"
         )
-        result["tree_relation"] = (
-            "current"
-            if check_tree and milestone_tree and check_tree == milestone_tree
-            else "historical"
-            if check_tree and milestone_tree
-            else "unbound"
+        result["tree_relation"] = _check_tree_relation(
+            state,
+            milestone_id_value,
+            check_tree,
+            milestone if isinstance(milestone, dict) else {},
         )
         rows.append(result)
     return rows
+
+
+def _check_tree_relation(
+    state: dict[str, Any],
+    milestone_id: Any,
+    check_tree: Any,
+    milestone: dict[str, Any],
+) -> str:
+    if not isinstance(check_tree, str) or not check_tree:
+        return "unbound"
+
+    current_tree = milestone.get("tree_sha")
+    if isinstance(current_tree, str) and current_tree and check_tree == current_tree:
+        return "current"
+
+    validated_sha = milestone.get("validated_sha")
+    validated_tree_sha = milestone.get("validated_tree_sha")
+    checkpoints = state.get("checkpoints", [])
+    matches = []
+    if isinstance(checkpoints, list):
+        for checkpoint in checkpoints:
+            if (
+                not isinstance(checkpoint, dict)
+                or checkpoint.get("milestone_id") != milestone_id
+                or checkpoint.get("tree_sha") != check_tree
+                or not isinstance(checkpoint.get("commit_sha"), str)
+            ):
+                continue
+            if isinstance(validated_sha, str) and checkpoint["commit_sha"] != validated_sha:
+                continue
+            if isinstance(validated_tree_sha, str) and checkpoint["tree_sha"] != validated_tree_sha:
+                continue
+            # A checkpoint is a validated local result. Prefer durable milestone
+            # identity, and otherwise require its exact verified Git intent.
+            milestone_binds_checkpoint = (
+                isinstance(validated_sha, str)
+                and isinstance(validated_tree_sha, str)
+                and checkpoint["commit_sha"] == validated_sha
+                and checkpoint["tree_sha"] == validated_tree_sha
+            )
+            if milestone_binds_checkpoint or _matching_checkpoint_intent(state, checkpoint):
+                matches.append(checkpoint)
+    if len(matches) == 1:
+        return "validated_checkpoint"
+
+    if isinstance(validated_tree_sha, str) and validated_tree_sha:
+        if check_tree == validated_tree_sha:
+            return "validated_tree"
+        return "historical"
+    if isinstance(current_tree, str) and current_tree:
+        return "historical"
+    return "unbound"
 
 
 def _associate_check_milestones(checks: Any, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
